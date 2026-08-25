@@ -1,0 +1,28 @@
+[package]
+name = "metavox-worldgen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+metavox-core = { workspace = true }
+metavox-data = { workspace = true }
+
+# Serialization
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+
+# Math
+glam = { workspace = true }
+
+# RNG
+rand = "0.8"
+rand_xoshiro = "0.6"
+
+# Hashing (MD5 for RandomSupport.seedFromHashOf — bit-exact parity)
+md-5 = "0.10"
+# SHA-256 for BiomeManager.obfuscateSeed (biome zoom seed)
+sha2 = "0.10"
+# Gzip decompression for structure NBT files
+flate2 = { workspace = true }

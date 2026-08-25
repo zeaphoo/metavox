@@ -1,0 +1,32 @@
+# Rust
+/target
+Cargo.lock
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.project
+.classpath
+.settings/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Environment
+.env
+.env.local
+
+# Logs
+*.log
+
+# macOS
+__MACOSX/
+
+# Java (compiled parity-test reference artifacts; sources are the *.java files)
+*.class
+/plans
+GAP_ANALYSIS.md
