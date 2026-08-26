@@ -173,7 +173,7 @@ mod tests {
     fn load_village_plains_town_centers() {
         let data_dir = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../../.links/minecraft_client_1.21.11/data/minecraft"
+            "/../../.links/minecraft_client_1.21.11/data/minecraft"
         );
         let pools = TemplatePoolData::load(Path::new(data_dir)).expect("load pools");
         // Village plains town_centers should have elements.
@@ -200,7 +200,7 @@ mod tests {
         // so the name should be minecraft:village/plains/town_centers
         let data_dir = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../../.links/minecraft_client_1.21.11/data/minecraft"
+            "/../../.links/minecraft_client_1.21.11/data/minecraft"
         );
         let pools = TemplatePoolData::load(Path::new(data_dir)).expect("load pools");
         assert!(pools.len() > 50, "should have many pools, got {}", pools.len());

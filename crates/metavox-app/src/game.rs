@@ -1485,7 +1485,7 @@ impl Game {
             Arc::new(metavox_worldgen::feature::data::FeatureLoader::from_default().load());
 
         // Load mob spawn data from vanilla biome JSONs.
-        let data_path = std::path::Path::new("../.links/minecraft_client_1.21.11/data");
+        let data_path = std::path::Path::new("./.links/minecraft_client_1.21.11/data");
         self.mob_spawn_data = Some(Arc::new(metavox_worldgen::mob_spawn::MobSpawnData::load(data_path)));
         tracing::info!("Loaded mob spawn data for {} biomes", 
             self.mob_spawn_data.as_ref().map(|d| d.biomes.len()).unwrap_or(0));

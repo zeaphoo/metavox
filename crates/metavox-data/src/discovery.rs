@@ -11,10 +11,10 @@ pub const ROOT_MARKER: &str = ".mcassetsroot";
 
 const COMPILE_TIME_ROOT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../../.links/minecraft_client_1.21.11"
+    "/../../.links/minecraft_client_1.21.11"
 );
 
-const CWD_RELATIVE_ROOT: &str = "../.links/minecraft_client_1.21.11";
+const CWD_RELATIVE_ROOT: &str = "./.links/minecraft_client_1.21.11";
 
 #[derive(Debug, thiserror::Error)]
 pub enum DiscoveryError {

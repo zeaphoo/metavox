@@ -604,7 +604,7 @@ mod tests {
 
     #[test]
     fn test_archaeology_tables_load() {
-        let data_path = Path::new("../../../.links/minecraft_client_1.21.11/data");
+        let data_path = Path::new("../../.links/minecraft_client_1.21.11/data");
         let data = LootTableData::load(data_path);
         for key in [
             "minecraft:archaeology/desert_pyramid",
@@ -688,7 +688,7 @@ mod tests {
         // `gameplay/fishing/treasure.json` — a bow/fishing-rod entry carries
         // `enchant_with_levels` with levels {"min": 5, "max": 20} and no
         // options (→ `#minecraft:on_random_loot`).
-        let data_path = Path::new("../../../.links/minecraft_client_1.21.11/data");
+        let data_path = Path::new("../../.links/minecraft_client_1.21.11/data");
         let data = LootTableData::load(data_path);
         let table = data
             .by_name
@@ -714,7 +714,7 @@ mod tests {
 
     #[test]
     fn test_load_vanilla_loot_tables() {
-        let data_path = Path::new("../../../.links/minecraft_client_1.21.11/data");
+        let data_path = Path::new("../../.links/minecraft_client_1.21.11/data");
         let data = LootTableData::load(data_path);
 
         // Check dirt.

@@ -126,7 +126,7 @@ mod tests {
     fn load_igloo_bottom() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../../.links/minecraft_client_1.21.11/data/minecraft/structure/igloo/bottom.nbt"
+            "/../../.links/minecraft_client_1.21.11/data/minecraft/structure/igloo/bottom.nbt"
         );
         let tmpl = StructureTemplate::load(Path::new(path)).expect("load igloo bottom");
         assert_eq!(tmpl.size, (7, 6, 9));

@@ -29,7 +29,7 @@ use std::sync::Arc;
 /// relative to this crate's manifest directory.
 pub const DEFAULT_DATA_DIR: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../../.links/minecraft_client_1.21.11/data/minecraft/worldgen"
+    "/../../.links/minecraft_client_1.21.11/data/minecraft/worldgen"
 );
 
 /// Loads and caches noises and density functions from the vanilla data files.

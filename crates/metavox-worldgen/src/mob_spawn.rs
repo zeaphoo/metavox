@@ -335,7 +335,7 @@ mod tests {
 
     #[test]
     fn test_load_plains_spawners() {
-        let data_path = Path::new("../../../.links/minecraft_client_1.21.11/data");
+        let data_path = Path::new("../../.links/minecraft_client_1.21.11/data");
         let data = MobSpawnData::load(data_path);
 
         let plains = data.get("minecraft:plains").expect("plains biome should exist");

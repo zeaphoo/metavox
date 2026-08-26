@@ -73,9 +73,9 @@ impl AudioEngine {
         }
         candidates.push(
             PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../../.links/minecraft_client_1.21.11/assets/minecraft"),
+                .join("../../.links/minecraft_client_1.21.11/assets/minecraft"),
         );
-        candidates.push(PathBuf::from("../.links/minecraft_client_1.21.11/assets/minecraft"));
+        candidates.push(PathBuf::from("./.links/minecraft_client_1.21.11/assets/minecraft"));
         for dir in candidates {
             let loaded = load_from_asset_dir(&dir);
             if !loaded.is_empty() {

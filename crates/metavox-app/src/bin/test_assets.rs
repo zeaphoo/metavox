@@ -16,7 +16,7 @@ fn main() -> Result<(), anyhow::Error> {
         .init();
 
     let asset_dir = std::env::var("METAVOX_ASSETS").unwrap_or_else(|_| {
-        "../.links/minecraft_client_1.21.11/assets/minecraft".to_string()
+        "./.links/minecraft_client_1.21.11/assets/minecraft".to_string()
     });
 
     let assets = AssetSystem::from_dir(&asset_dir)?;

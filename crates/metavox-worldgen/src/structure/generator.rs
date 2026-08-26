@@ -219,7 +219,7 @@ mod tests {
     fn load_structure_configs() {
         let data_dir = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../../.links/minecraft_client_1.21.11/data/minecraft"
+            "/../../.links/minecraft_client_1.21.11/data/minecraft"
         );
         let cfgs = StructureConfigData::load(Path::new(data_dir)).expect("load configs");
         assert!(cfgs.len() >= 30, "should have many configs, got {}", cfgs.len());
@@ -239,7 +239,7 @@ mod tests {
     fn template_paths_for_igloo() {
         let data_dir = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../../.links/minecraft_client_1.21.11/data/minecraft"
+            "/../../.links/minecraft_client_1.21.11/data/minecraft"
         );
         let paths = template_paths_for_structure("igloo", "igloo", Path::new(data_dir));
         assert_eq!(paths.len(), 3, "igloo should have 3 parts: bottom, middle, top");
@@ -249,7 +249,7 @@ mod tests {
     fn template_paths_for_shipwreck() {
         let data_dir = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../../.links/minecraft_client_1.21.11/data/minecraft"
+            "/../../.links/minecraft_client_1.21.11/data/minecraft"
         );
         let paths = template_paths_for_structure("shipwreck", "shipwreck", Path::new(data_dir));
         assert!(!paths.is_empty(), "shipwreck should have template files");
