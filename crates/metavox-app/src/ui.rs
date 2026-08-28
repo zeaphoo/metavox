@@ -3373,6 +3373,8 @@ fn container_frame<T>(
     title: &str,
     panel_w: f32,
     panel_h: f32,
+    gui: Option<&crate::gui_tex::GuiTex>,
+    bg_name: Option<&str>,
     body: impl FnOnce(&mut egui::Ui, egui::Pos2) -> T,
 ) -> T {
     let mut out = None;
@@ -3386,7 +3388,15 @@ fn container_frame<T>(
             let px = (avail.x - panel_w) / 2.0;
             let py = (avail.y - panel_h) / 2.0;
             let panel_rect = egui::Rect::from_min_size(egui::Pos2::new(px, py), egui::vec2(panel_w, panel_h));
+            // egui-drawn MC-style bevel panel (no external texture — the
+            // vanilla GUI art is inconsistent across GPUs, so we draw it).
+            let _ = (gui, bg_name);
             draw_panel(ui, panel_rect);
+            ui.painter().rect_filled(
+                panel_rect,
+                0.0,
+                Color32::from_rgba_premultiplied(0, 0, 0, 24),
+            );
             ui.painter().text(
                 egui::Pos2::new(px + 8.0, py + 6.0),
                 egui::Align2::LEFT_TOP,
@@ -3484,6 +3494,8 @@ pub fn render_block_container_screen(
     ctx: &egui::Context,
     state: &mut BlockContainerUi,
     item_registry: &metavox_core::item::ItemRegistry,
+    icons: Option<&crate::item_icons::ItemIcons>,
+    gui: Option<&crate::gui_tex::GuiTex>,
 ) -> InventoryAction {
     let n = BlockContainerUi::container_slots(&state.kind);
     let title = match state.kind.as_str() {
@@ -3492,53 +3504,92 @@ pub fn render_block_container_screen(
         "shulker_box" => "Shulker Box",
         _ => "Container",
     };
-    let panel_h = 166.0 + ((n + 8) / 9).max(1) as f32 * 0.0;
+    // MC imageHeights: hopper 133, dispenser/shulker 166.
+    let panel_h = if state.kind == "hopper" { 133.0 } else { 166.0 };
     let panel_w = 176.0;
+    let bg = match state.kind.as_str() {
+        "hopper" => Some("container/hopper"),
+        "dispenser" | "dropper" => Some("container/dispenser"),
+        // Shulker boxes use the two-part `generic_54` sheet (MC splits the
+        // blit at rows*18+17 / v=126); a single-region blit would paint
+        // phantom slot rows, so the beveled panel stands in for now.
+        "shulker_box" => None,
+        _ => None,
+    };
 
-    container_frame(ctx, title, panel_w, panel_h, |ui, origin| {
+    container_frame(ctx, title, panel_w, panel_h, gui, bg, |ui, origin| {
         let mut action = InventoryAction::None;
         let (px, py) = (origin.x, origin.y);
-        // Container slots.
+        // Shulker boxes: two-part `generic_54` blit (MC `ContainerScreen.
+        // renderBg` — container region v=0..rows*18+17, player region
+        // v=126..126+96).
+        if state.kind == "shulker_box" {
+            if let Some(g) = gui {
+                let rows = 3u32;
+                let top_h = rows * 18 + 17;
+                g.blit_region(
+                    ui,
+                    "container/generic_54",
+                    egui::Rect::from_min_size(
+                        egui::pos2(px, py),
+                        egui::vec2(176.0, top_h as f32),
+                    ),
+                    [0, 0, 176, top_h],
+                );
+                g.blit_region(
+                    ui,
+                    "container/generic_54",
+                    egui::Rect::from_min_size(
+                        egui::pos2(px, py + top_h as f32),
+                        egui::vec2(176.0, 96.0),
+                    ),
+                    [0, 126, 176, 96],
+                );
+            }
+        }
+        // Container slots (MC coordinates).
         match state.kind.as_str() {
+            // MC `HopperMenu`: 5 slots at (44+j*18, 20).
             "hopper" => {
-                let x0 = px + (panel_w - 5.0 * SLOT_SIZE) / 2.0;
                 for i in 0..5 {
-                    render_slot(ui, &mut state.container, i, x0 + i as f32 * SLOT_SIZE, py + 18.0, item_registry);
+                    render_slot(ui, &mut state.container, i, px + 44.0 + i as f32 * 18.0, py + 20.0, item_registry, icons);
                 }
             }
+            // MC `DispenserMenu`: 3×3 at (62,17).
             "dispenser" | "dropper" => {
-                let x0 = px + (panel_w - 3.0 * SLOT_SIZE) / 2.0;
                 for row in 0..3 {
                     for col in 0..3 {
                         render_slot(
                             ui,
                             &mut state.container,
                             row * 3 + col,
-                            x0 + col as f32 * SLOT_SIZE,
-                            py + 18.0 + row as f32 * SLOT_SIZE,
+                            px + 62.0 + col as f32 * 18.0,
+                            py + 17.0 + row as f32 * 18.0,
                             item_registry,
+                            icons,
                         );
                     }
                 }
             }
+            // Shulker box / generic container: 3×9 at (8,18) (MC `ChestMenu`).
             _ => {
-                let x0 = px + (panel_w - 9.0 * SLOT_SIZE) / 2.0;
                 for row in 0..3 {
                     for col in 0..9 {
                         render_slot(
                             ui,
                             &mut state.container,
                             row * 9 + col,
-                            x0 + col as f32 * SLOT_SIZE,
-                            py + 18.0 + row as f32 * SLOT_SIZE,
+                            px + 8.0 + col as f32 * 18.0,
+                            py + 18.0 + row as f32 * 18.0,
                             item_registry,
+                            icons,
                         );
                     }
                 }
             }
         }
-        // Player inventory (3x9 + hotbar).
-        let inv_y = py + 18.0 + ((n + 8) / 9).max(1) as f32 * SLOT_SIZE + 14.0;
+        // Player inventory: hopper at (8,51); others at (8,84).
+        let inv_y = if state.kind == "hopper" { 51.0 } else { 84.0 };
         let p_start = state.player_start();
         let h_start = state.hotbar_start();
         render_player_slots(
@@ -3549,8 +3600,9 @@ pub fn render_block_container_screen(
             px + 8.0,
             inv_y,
             item_registry,
+            icons,
         );
-        render_carried(ui, &state.container);
+        render_carried(ui, &state.container, icons);
         if esc_closes(ctx) {
             action = InventoryAction::Close;
         }
@@ -3571,6 +3623,8 @@ pub fn render_furnace_screen(
     recipes: &metavox_core::recipe::RecipeManager,
     player: &mut PlayerContainer,
     item_registry: &metavox_core::item::ItemRegistry,
+    icons: Option<&crate::item_icons::ItemIcons>,
+    gui: Option<&crate::gui_tex::GuiTex>,
 ) -> InventoryAction {
     // 3 furnace slots + 36 player slots in one Container for click logic.
     let mut slots: Vec<Slot> = Vec::with_capacity(39);
@@ -3587,61 +3641,45 @@ pub fn render_furnace_screen(
     const INV_START: usize = 3;
     const HOTBAR_START: usize = 30;
 
-    let action = container_frame(ctx, title, 176.0, 166.0, |ui, origin| {
+    // MC `AbstractFurnaceScreen`: furnace.png background; input (56,17),
+    // fuel (56,53), result (116,35), flame (56,36 14×14), arrow (79,35 22×16).
+    let action = container_frame(ctx, title, 176.0, 166.0, gui, Some("container/furnace"), |ui, origin| {
         let mut action = InventoryAction::None;
         let (px, py) = (origin.x, origin.y);
         // Input slot (left).
-        render_slot(ui, &mut container, 0, px + 8.0, py + 18.0, item_registry);
+        render_slot(ui, &mut container, 0, px + 56.0, py + 17.0, item_registry, icons);
         // Fuel slot (bottom-left).
-        render_slot(ui, &mut container, 1, px + 8.0, py + 18.0 + 2.0 * SLOT_SIZE, item_registry);
+        render_slot(ui, &mut container, 1, px + 56.0, py + 53.0, item_registry, icons);
         // Result slot (right).
-        render_slot(ui, &mut container, 2, px + 98.0, py + 18.0 + SLOT_SIZE / 2.0, item_registry);
+        render_slot(ui, &mut container, 2, px + 116.0, py + 35.0, item_registry, icons);
 
-        // Flame indicator (fuel burn) between the input and fuel slots.
-        let flame_rect = egui::Rect::from_min_size(
-            egui::Pos2::new(px + 30.0, py + 18.0 + 2.0 * SLOT_SIZE - 12.0),
-            egui::vec2(14.0, 14.0),
-        );
-        ui.painter().rect_filled(flame_rect, 0.0, Color32::from_rgb(60, 60, 60));
-        let flame_h = (state.fuel_progress() * 12.0) as f32;
-        if flame_h > 0.0 {
-            ui.painter().rect_filled(
-                egui::Rect::from_min_size(
-                    egui::Pos2::new(flame_rect.left() + 2.0, flame_rect.bottom() - flame_h),
-                    egui::vec2(10.0, flame_h),
-                ),
-                0.0,
-                Color32::from_rgb(255, 150, 40),
+        // Flame indicator (MC `lit_progress` sprite, bottom `f` pixels of the
+        // 14×14 sprite are blitted, rising as fuel burns).
+        let flame_f = (state.fuel_progress() * 14.0).round() as u32;
+        let flame_f = flame_f.min(14);
+        if flame_f > 0 && gui.is_some() {
+            let sprite_h = flame_f as f32;
+            let rect = egui::Rect::from_min_size(
+                egui::Pos2::new(px + 56.0, py + 36.0 + 14.0 - sprite_h),
+                egui::vec2(14.0, sprite_h),
             );
+            gui.unwrap().blit_region(ui, "furnace/lit_progress", rect, [0, 14 - flame_f, 14, flame_f]);
         }
-        // Cook progress arrow (input → result).
-        let arrow_rect = egui::Rect::from_min_size(
-            egui::Pos2::new(px + 52.0, py + 18.0 + SLOT_SIZE / 2.0),
-            egui::vec2(22.0, 16.0),
-        );
-        ui.painter().rect_filled(arrow_rect, 0.0, Color32::from_rgb(60, 60, 60));
-        let fill_w = state.cook_progress() * 20.0;
-        if fill_w > 0.0 {
-            ui.painter().rect_filled(
-                egui::Rect::from_min_size(
-                    arrow_rect.min + egui::vec2(1.0, 1.0),
-                    egui::vec2(fill_w, 14.0),
-                ),
-                0.0,
-                Color32::from_rgb(200, 200, 220),
-            );
-        }
-        ui.painter().text(
-            egui::Pos2::new(arrow_rect.right() + 8.0, arrow_rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            "→",
-            egui::FontId::proportional(14.0),
-            crate::inventory_ui::TEXT_DARK,
-        );
 
-        // Player inventory.
-        render_player_slots(ui, &mut container, INV_START, HOTBAR_START, px + 8.0, py + 84.0, item_registry);
-        render_carried(ui, &container);
+        // Cook progress arrow (MC `burn_progress` sprite, `w` pixels of the
+        // 22×16 sprite, growing left→right).
+        let arrow_w = (state.cook_progress() * 22.0).round() as u32;
+        if arrow_w > 0 && gui.is_some() {
+            let rect = egui::Rect::from_min_size(
+                egui::Pos2::new(px + 79.0, py + 35.0),
+                egui::vec2(arrow_w as f32, 16.0),
+            );
+            gui.unwrap().blit_region(ui, "furnace/burn_progress", rect, [0, 0, arrow_w, 16]);
+        }
+
+        // Player inventory (MC: main 3×9 at 8,84, hotbar at 8,142).
+        render_player_slots(ui, &mut container, INV_START, HOTBAR_START, px + 8.0, py + 84.0, item_registry, icons);
+        render_carried(ui, &container, icons);
         if esc_closes(ctx) {
             action = InventoryAction::Close;
         }
@@ -3734,8 +3772,10 @@ pub fn render_merchant_screen(
     state: &mut MerchantState,
     player: &mut PlayerContainer,
     item_registry: &metavox_core::item::ItemRegistry,
+    icons: Option<&crate::item_icons::ItemIcons>,
+    gui: Option<&crate::gui_tex::GuiTex>,
 ) -> InventoryAction {
-    container_frame(ctx, "Merchant", 276.0, 166.0, |ui, origin| {
+    container_frame(ctx, "Merchant", 276.0, 168.0, gui, Some("container/villager"), |ui, origin| {
         let mut action = InventoryAction::None;
         let (px, py) = (origin.x, origin.y);
 
@@ -3797,9 +3837,10 @@ pub fn render_merchant_screen(
             );
         }
 
-        // Trade slots (2 in, 1 out) — display-only (MC `MerchantScreen`):
-        // the exchange happens on the Trade button below.
-        let slots_x = px + 130.0;
+        // Trade slots (MC `MerchantMenu`: cost A (136,37), cost B (162,37),
+        // result (220,37)); the exchange happens on the Trade button below.
+        let slots_xy = [(136.0, 37.0), (162.0, 37.0), (220.0, 37.0)];
+        let slots_x = px + 136.0;
 
         // Entity preview (MC `MerchantScreen` renders the villager mob next
         // to the trades via `EntityRenderDispatcher`; the engine's GUI has
@@ -3808,8 +3849,9 @@ pub fn render_merchant_screen(
         crate::inventory_ui::draw_entity_preview(ui, "villager", egui::Pos2::new(px + 210.0, py + 18.0), 44.0);
 
         for (i, s) in state.slots.iter().enumerate() {
+            let (sx, sy) = slots_xy[i];
             let rect = egui::Rect::from_min_size(
-                egui::Pos2::new(slots_x + i as f32 * (SLOT_SIZE + 2.0), py + 38.0),
+                egui::Pos2::new(px + sx, py + sy),
                 egui::vec2(SLOT_SIZE, SLOT_SIZE),
             );
             ui.painter().rect_filled(rect, 0.0, Color32::from_rgb(139, 139, 139));
@@ -3873,8 +3915,9 @@ pub fn render_merchant_screen(
             px + 8.0,
             py + 84.0,
             item_registry,
+        icons,
         );
-        render_carried(ui, &player.container);
+        render_carried(ui, &player.container, icons);
         if esc_closes(ctx) {
             action = InventoryAction::Close;
         }
@@ -3998,6 +4041,8 @@ pub fn render_grindstone_screen(
     reg: &metavox_core::enchant::EnchantmentRegistry,
     player: &mut PlayerContainer,
     item_registry: &metavox_core::item::ItemRegistry,
+    icons: Option<&crate::item_icons::ItemIcons>,
+    gui: Option<&crate::gui_tex::GuiTex>,
 ) -> InventoryAction {
     let mut slots: Vec<Slot> = Vec::with_capacity(39);
     slots.push(Slot::new().with_stack(state.slots[0].clone()));
@@ -4013,12 +4058,13 @@ pub fn render_grindstone_screen(
     const INV_START: usize = 3;
     const HOTBAR_START: usize = 30;
 
-    let action = container_frame(ctx, "Grindstone", 176.0, 166.0, |ui, origin| {
+    let action = container_frame(ctx, "Grindstone", 176.0, 166.0, gui, Some("container/grindstone"), |ui, origin| {
         let mut action = InventoryAction::None;
         let (px, py) = (origin.x, origin.y);
-        render_slot(ui, &mut container, 0, px + 8.0, py + 18.0, item_registry);
-        render_slot(ui, &mut container, 1, px + 8.0, py + 18.0 + SLOT_SIZE, item_registry);
-        render_slot(ui, &mut container, 2, px + 98.0, py + 18.0 + SLOT_SIZE / 2.0, item_registry);
+        // MC `GrindstoneMenu`: inputs (49,19)/(49,40), result (129,34).
+        render_slot(ui, &mut container, 0, px + 49.0, py + 19.0, item_registry, icons);
+        render_slot(ui, &mut container, 1, px + 49.0, py + 40.0, item_registry, icons);
+        render_slot(ui, &mut container, 2, px + 129.0, py + 34.0, item_registry, icons);
         ui.painter().text(
             egui::Pos2::new(px + 52.0, py + 18.0 + SLOT_SIZE / 2.0),
             egui::Align2::LEFT_CENTER,
@@ -4033,8 +4079,8 @@ pub fn render_grindstone_screen(
             egui::FontId::proportional(10.0),
             crate::inventory_ui::TEXT_DARK,
         );
-        render_player_slots(ui, &mut container, INV_START, HOTBAR_START, px + 8.0, py + 84.0, item_registry);
-        render_carried(ui, &container);
+        render_player_slots(ui, &mut container, INV_START, HOTBAR_START, px + 8.0, py + 84.0, item_registry, icons);
+        render_carried(ui, &container, icons);
         if esc_closes(ctx) {
             action = InventoryAction::Close;
         }
@@ -4145,6 +4191,8 @@ pub fn render_stonecutter_screen(
     tags: &metavox_core::tags::TagRegistry,
     player: &mut PlayerContainer,
     item_registry: &metavox_core::item::ItemRegistry,
+    icons: Option<&crate::item_icons::ItemIcons>,
+    gui: Option<&crate::gui_tex::GuiTex>,
 ) -> InventoryAction {
     let mut slots: Vec<Slot> = Vec::with_capacity(38);
     slots.push(Slot::new().with_stack(state.input.clone())); // 0 input
@@ -4160,15 +4208,17 @@ pub fn render_stonecutter_screen(
     const HOTBAR_START: usize = 29;
     let mut took_output = false;
 
-    let action = container_frame(ctx, "Stonecutter", 176.0, 166.0, |ui, origin| {
+    let action = container_frame(ctx, "Stonecutter", 176.0, 166.0, gui, Some("container/stonecutter"), |ui, origin| {
         let mut action = InventoryAction::None;
         let (px, py) = (origin.x, origin.y);
-        render_slot(ui, &mut container, 0, px + 8.0, py + 18.0, item_registry);
+        // MC `StonecutterMenu`: input (20,33), result (143,33).
+        render_slot(ui, &mut container, 0, px + 20.0, py + 33.0, item_registry, icons);
+        render_slot(ui, &mut container, 1, px + 143.0, py + 33.0, item_registry, icons);
 
-        // Recipe list (MC's left list).
+        // Recipe list (MC's left list at 33,13).
         let list_rect = egui::Rect::from_min_size(
-            egui::Pos2::new(px + 30.0, py + 18.0),
-            egui::vec2(100.0, 58.0),
+            egui::Pos2::new(px + 33.0, py + 13.0),
+            egui::vec2(96.0, 58.0),
         );
         ui.painter().rect_filled(list_rect, 0.0, Color32::from_rgb(120, 120, 120));
         let mut y = list_rect.top() + 2.0;
@@ -4216,10 +4266,10 @@ pub fn render_stonecutter_screen(
             egui::FontId::proportional(14.0),
             crate::inventory_ui::TEXT_DARK,
         );
-        render_slot(ui, &mut container, 1, px + 150.0, py + 18.0, item_registry);
+        render_slot(ui, &mut container, 1, px + 150.0, py + 18.0, item_registry, icons);
 
-        render_player_slots(ui, &mut container, INV_START, HOTBAR_START, px + 8.0, py + 84.0, item_registry);
-        render_carried(ui, &container);
+        render_player_slots(ui, &mut container, INV_START, HOTBAR_START, px + 8.0, py + 84.0, item_registry, icons);
+        render_carried(ui, &container, icons);
         if esc_closes(ctx) {
             action = InventoryAction::Close;
         }
@@ -4376,6 +4426,8 @@ pub fn render_loom_screen(
     state: &mut LoomState,
     player: &mut PlayerContainer,
     item_registry: &metavox_core::item::ItemRegistry,
+    icons: Option<&crate::item_icons::ItemIcons>,
+    gui: Option<&crate::gui_tex::GuiTex>,
 ) -> InventoryAction {
     let mut slots: Vec<Slot> = Vec::with_capacity(38);
     slots.push(Slot::new().with_stack(state.banner.clone())); // 0 banner
@@ -4393,25 +4445,19 @@ pub fn render_loom_screen(
     const HOTBAR_START: usize = 31;
     let mut took_output = false;
 
-    let action = container_frame(ctx, "Loom", 176.0, 190.0, |ui, origin| {
+    let action = container_frame(ctx, "Loom", 176.0, 166.0, gui, Some("container/loom"), |ui, origin| {
         let mut action = InventoryAction::None;
         let (px, py) = (origin.x, origin.y);
-        // Slots: banner (top-left), dye (below), pattern (top-right), output (right).
-        render_slot(ui, &mut container, 0, px + 8.0, py + 18.0, item_registry);
-        render_slot(ui, &mut container, 1, px + 8.0, py + 18.0 + SLOT_SIZE, item_registry);
-        render_slot(ui, &mut container, 2, px + 98.0, py + 18.0, item_registry);
-        ui.painter().text(
-            egui::Pos2::new(px + 70.0, py + 18.0 + SLOT_SIZE / 2.0),
-            egui::Align2::CENTER_CENTER,
-            "→",
-            egui::FontId::proportional(14.0),
-            crate::inventory_ui::TEXT_DARK,
-        );
-        render_slot(ui, &mut container, 3, px + 98.0, py + 18.0 + 2.0 * SLOT_SIZE, item_registry);
+        // MC `LoomMenu`: banner (13,26), dye (33,26), pattern (23,45),
+        // result (143,57).
+        render_slot(ui, &mut container, 0, px + 13.0, py + 26.0, item_registry, icons);
+        render_slot(ui, &mut container, 1, px + 33.0, py + 26.0, item_registry, icons);
+        render_slot(ui, &mut container, 2, px + 23.0, py + 45.0, item_registry, icons);
+        render_slot(ui, &mut container, 3, px + 143.0, py + 57.0, item_registry, icons);
 
-        // Pattern grid (MC's pattern list on the left).
-        let grid_x = px + 8.0;
-        let grid_y = py + 58.0;
+        // Pattern grid (MC's pattern list on the left at 13,13).
+        let grid_x = px + 11.0;
+        let grid_y = py + 13.0;
         let cols = 3usize;
         for (i, pat) in LOOM_PATTERNS.iter().enumerate() {
             let col = i % cols;
@@ -4440,8 +4486,8 @@ pub fn render_loom_screen(
         }
 
         // Player inventory.
-        render_player_slots(ui, &mut container, INV_START, HOTBAR_START, px + 8.0, py + 118.0, item_registry);
-        render_carried(ui, &container);
+        render_player_slots(ui, &mut container, INV_START, HOTBAR_START, px + 8.0, py + 118.0, item_registry, icons);
+        render_carried(ui, &container, icons);
         if esc_closes(ctx) {
             action = InventoryAction::Close;
         }
@@ -4573,6 +4619,8 @@ pub fn render_enchant_screen(
     player: &mut PlayerContainer,
     xp_level: i32,
     item_registry: &metavox_core::item::ItemRegistry,
+    icons: Option<&crate::item_icons::ItemIcons>,
+    gui: Option<&crate::gui_tex::GuiTex>,
 ) -> InventoryAction {
     let mut slots: Vec<Slot> = Vec::with_capacity(38);
     slots.push(Slot::new().with_stack(state.item.clone())); // 0 item
@@ -4589,11 +4637,12 @@ pub fn render_enchant_screen(
     let mut enchanted = false;
     let mut applied_any: Vec<String> = Vec::new();
 
-    let action = container_frame(ctx, "Enchanting Table", 176.0, 166.0, |ui, origin| {
+    let action = container_frame(ctx, "Enchanting Table", 176.0, 166.0, gui, Some("container/enchanting_table"), |ui, origin| {
         let mut action = InventoryAction::None;
         let (px, py) = (origin.x, origin.y);
-        render_slot(ui, &mut container, 0, px + 8.0, py + 18.0, item_registry);
-        render_slot(ui, &mut container, 1, px + 8.0, py + 18.0 + SLOT_SIZE, item_registry);
+        // MC `EnchantmentMenu`: item (15,47), lapis (35,47).
+        render_slot(ui, &mut container, 0, px + 15.0, py + 47.0, item_registry, icons);
+        render_slot(ui, &mut container, 1, px + 35.0, py + 47.0, item_registry, icons);
         ui.painter().text(
             egui::Pos2::new(px + 32.0, py + 18.0 + SLOT_SIZE / 2.0 + SLOT_SIZE),
             egui::Align2::LEFT_CENTER,
@@ -4662,8 +4711,8 @@ pub fn render_enchant_screen(
             crate::inventory_ui::TEXT_DARK,
         );
 
-        render_player_slots(ui, &mut container, INV_START, HOTBAR_START, px + 8.0, py + 84.0, item_registry);
-        render_carried(ui, &container);
+        render_player_slots(ui, &mut container, INV_START, HOTBAR_START, px + 8.0, py + 84.0, item_registry, icons);
+        render_carried(ui, &container, icons);
         if esc_closes(ctx) {
             action = InventoryAction::Close;
         }
@@ -4787,6 +4836,8 @@ pub fn render_brewing_screen(
     state: &mut BrewingState,
     player: &mut PlayerContainer,
     item_registry: &metavox_core::item::ItemRegistry,
+    icons: Option<&crate::item_icons::ItemIcons>,
+    gui: Option<&crate::gui_tex::GuiTex>,
 ) -> InventoryAction {
     let mut slots: Vec<Slot> = Vec::with_capacity(41);
     for i in 0..5 {
@@ -4802,18 +4853,16 @@ pub fn render_brewing_screen(
     const INV_START: usize = 5;
     const HOTBAR_START: usize = 32;
 
-    let action = container_frame(ctx, "Brewing Stand", 176.0, 166.0, |ui, origin| {
+    let action = container_frame(ctx, "Brewing Stand", 176.0, 166.0, gui, Some("container/brewing_stand"), |ui, origin| {
         let mut action = InventoryAction::None;
         let (px, py) = (origin.x, origin.y);
-        // Bottle slots (top row).
-        let x0 = px + 32.0;
-        for i in 0..3 {
-            render_slot(ui, &mut container, i, x0 + i as f32 * SLOT_SIZE, py + 18.0, item_registry);
+        // MC `BrewingStandMenu`: potions (56,51)/(79,58)/(102,51),
+        // ingredient (79,17), fuel (17,17).
+        for (i, (sx, sy)) in [(56.0, 51.0), (79.0, 58.0), (102.0, 51.0)].iter().enumerate() {
+            render_slot(ui, &mut container, i, px + sx, py + sy, item_registry, icons);
         }
-        // Ingredient slot (center).
-        render_slot(ui, &mut container, 3, px + 80.0, py + 18.0 + SLOT_SIZE, item_registry);
-        // Fuel slot (bottom-left, blaze powder).
-        render_slot(ui, &mut container, 4, px + 8.0, py + 18.0 + 2.0 * SLOT_SIZE, item_registry);
+        render_slot(ui, &mut container, 3, px + 79.0, py + 17.0, item_registry, icons);
+        render_slot(ui, &mut container, 4, px + 17.0, py + 17.0, item_registry, icons);
         // Progress arrow.
         let arrow = egui::Rect::from_min_size(
             egui::Pos2::new(px + 104.0, py + 18.0 + SLOT_SIZE),
@@ -4828,8 +4877,8 @@ pub fn render_brewing_screen(
                 Color32::from_rgb(255, 200, 120),
             );
         }
-        render_player_slots(ui, &mut container, INV_START, HOTBAR_START, px + 8.0, py + 84.0, item_registry);
-        render_carried(ui, &container);
+        render_player_slots(ui, &mut container, INV_START, HOTBAR_START, px + 8.0, py + 84.0, item_registry, icons);
+        render_carried(ui, &container, icons);
         if esc_closes(ctx) {
             action = InventoryAction::Close;
         }
@@ -4893,6 +4942,8 @@ pub fn render_beacon_screen(
     state: &mut BeaconState,
     player: &mut PlayerContainer,
     item_registry: &metavox_core::item::ItemRegistry,
+    icons: Option<&crate::item_icons::ItemIcons>,
+    gui: Option<&crate::gui_tex::GuiTex>,
 ) -> InventoryAction {
     let mut slots: Vec<Slot> = Vec::with_capacity(37);
     slots.push(Slot::new().with_stack(state.item.clone())); // 0 payment
@@ -4907,18 +4958,11 @@ pub fn render_beacon_screen(
     const HOTBAR_START: usize = 28;
     let mut changed = false;
 
-    let action = container_frame(ctx, "Beacon", 232.0, 166.0, |ui, origin| {
+    let action = container_frame(ctx, "Beacon", 230.0, 219.0, gui, Some("container/beacon"), |ui, origin| {
         let mut action = InventoryAction::None;
         let (px, py) = (origin.x, origin.y);
-        // Payment slot.
-        render_slot(ui, &mut container, 0, px + 8.0, py + 18.0, item_registry);
-        ui.painter().text(
-            egui::Pos2::new(px + 8.0, py + 18.0 + SLOT_SIZE + 2.0),
-            egui::Align2::LEFT_TOP,
-            "Payment",
-            egui::FontId::proportional(9.0),
-            crate::inventory_ui::TEXT_DARK,
-        );
+        // Payment slot (MC `BeaconMenu` at 136,110).
+        render_slot(ui, &mut container, 0, px + 136.0, py + 110.0, item_registry, icons);
 
         // Tier indicator (MC pyramid level 1-4).
         ui.painter().text(
@@ -5006,8 +5050,8 @@ pub fn render_beacon_screen(
             }
         }
 
-        render_player_slots(ui, &mut container, INV_START, HOTBAR_START, px + 8.0, py + 130.0, item_registry);
-        render_carried(ui, &container);
+        render_player_slots(ui, &mut container, INV_START, HOTBAR_START, px + 8.0, py + 108.0, item_registry, icons);
+        render_carried(ui, &container, icons);
         if esc_closes(ctx) {
             action = InventoryAction::Close;
         }
@@ -5055,6 +5099,8 @@ pub fn render_horse_inventory_screen(
     ctx: &egui::Context,
     state: &mut HorseUiState,
     item_registry: &metavox_core::item::ItemRegistry,
+    icons: Option<&crate::item_icons::ItemIcons>,
+    gui: Option<&crate::gui_tex::GuiTex>,
 ) -> InventoryAction {
     // 17 horse slots + 36 player slots.
     let mut slots: Vec<Slot> = Vec::with_capacity(53);
@@ -5077,12 +5123,12 @@ pub fn render_horse_inventory_screen(
     const INV_START: usize = 17;
     const HOTBAR_START: usize = 44;
 
-    let action = container_frame(ctx, "Horse", 176.0, 184.0, |ui, origin| {
+    let action = container_frame(ctx, "Horse", 176.0, 184.0, gui, Some("container/horse"), |ui, origin| {
         let mut action = InventoryAction::None;
         let (px, py) = (origin.x, origin.y);
         // Saddle (0) + chest/armor (1).
-        render_slot(ui, &mut container, 0, px + 8.0, py + 18.0, item_registry);
-        render_slot(ui, &mut container, 1, px + 8.0, py + 18.0 + SLOT_SIZE, item_registry);
+        render_slot(ui, &mut container, 0, px + 8.0, py + 18.0, item_registry, icons);
+        render_slot(ui, &mut container, 1, px + 8.0, py + 18.0 + SLOT_SIZE, item_registry, icons);
         ui.painter().text(
             egui::Pos2::new(px + 8.0, py + 18.0 + 2.0 * SLOT_SIZE + 2.0),
             egui::Align2::LEFT_TOP,
@@ -5102,6 +5148,7 @@ pub fn render_horse_inventory_screen(
                 x0 + col as f32 * SLOT_SIZE,
                 py + 18.0 + row as f32 * SLOT_SIZE,
                 item_registry,
+            icons,
             );
         }
         if !state.has_chest {
@@ -5113,8 +5160,8 @@ pub fn render_horse_inventory_screen(
                 Color32::from_rgb(120, 120, 120),
             );
         }
-        render_player_slots(ui, &mut container, INV_START, HOTBAR_START, px + 8.0, py + 92.0, item_registry);
-        render_carried(ui, &container);
+        render_player_slots(ui, &mut container, INV_START, HOTBAR_START, px + 8.0, py + 92.0, item_registry, icons);
+        render_carried(ui, &container, icons);
         if esc_closes(ctx) {
             action = InventoryAction::Close;
         }
@@ -5284,13 +5331,13 @@ pub fn creative_tab(id: &ItemId, props: &metavox_core::item::ItemProperties) -> 
     4
 }
 
-/// Creative mode screen state.
+/// Creative mode screen state (MC `CreativeModeInventoryScreen`).
 pub struct CreativeState {
-    /// Selected `CREATIVE_TABS` index.
+    /// Index into `CreativeTabs::visible_tabs()` (0 = building_blocks).
     pub tab: usize,
-    /// Search filter (MC searches by item display name).
+    /// Search filter (MC `SearchBox`, only active on the SEARCH tab).
     pub search: String,
-    /// Scroll offset of the item grid.
+    /// Scroll offset in [0, 1] (MC `scrollOffs`).
     pub scroll: f32,
 }
 
@@ -5304,19 +5351,37 @@ impl Default for CreativeState {
     }
 }
 
-/// Render the creative mode item list (MC `CreativeModeInventoryScreen`):
-/// tabs along the top, a search box, the scrollable item grid, and the
-/// player's hotbar at the bottom. Clicking an item gives a full stack into
-/// the cursor; shift-click places it into the selected hotbar slot
-/// (MC `CreativeModeInventoryScreen` click-to-give, `SetCreativeModeSlot`).
+/// MC `CreativeModeInventoryScreen` layout constants.
+const CREATIVE_W: f32 = 195.0;
+const CREATIVE_H: f32 = 136.0;
+const CREATIVE_ROWS: usize = 5;
+const CREATIVE_COLS: usize = 9;
+const TAB_W: f32 = 26.0;
+const TAB_H: f32 = 32.0;
+const SCROLLER_W: f32 = 12.0;
+const SCROLLER_H: f32 = 15.0;
+/// Standard ItemStack icon size in the GUI (MC `DEFAULT_ITEM_SIZE`).
+const ICON: f32 = 16.0;
+
+/// Render the creative mode inventory with the vanilla 1.21.11 layout:
+/// 195×136 panel, a 26×32 tab strip (top/bottom row, right-aligned tabs),
+/// the 5×9 item grid, scrollbar, and (on the search tab) the search box.
+/// Item clicks give a full stack to the cursor; shift-click places into the
+/// selected hotbar slot, matching `CreativeModeInventoryScreen.slotClicked`.
+#[allow(clippy::too_many_arguments)]
 pub fn render_creative_screen(
     ctx: &egui::Context,
     state: &mut CreativeState,
     player: &mut PlayerContainer,
     selected_hotbar: usize,
     item_registry: &metavox_core::item::ItemRegistry,
+    icons: Option<&crate::item_icons::ItemIcons>,
+    tabs: &crate::creative_tabs::CreativeTabs,
+    gui: Option<&crate::gui_tex::GuiTex>,
 ) -> InventoryAction {
     let mut action = InventoryAction::None;
+    let visible: Vec<&crate::creative_tabs::CreativeTabDef> = tabs.visible_tabs(false);
+    let sel = visible.get(state.tab.min(visible.len() - 1)).copied();
 
     egui::CentralPanel::default()
         .frame(egui::Frame {
@@ -5325,142 +5390,447 @@ pub fn render_creative_screen(
         })
         .show(ctx, |ui| {
             let avail = ui.available_size();
-            let px = (avail.x - 176.0) / 2.0;
+            let left_pos = ((avail.x - CREATIVE_W) / 2.0).max(0.0);
+            let top_pos = ((avail.y - CREATIVE_H) / 2.0).max(0.0);
+            let bg_rect = egui::Rect::from_min_size(
+                egui::pos2(left_pos, top_pos),
+                egui::vec2(CREATIVE_W, CREATIVE_H),
+            );
 
-            // ── Tabs (MC `CreativeModeInventoryScreen` tab strip) ──
-            let tab_w = 176.0 / CREATIVE_TABS.len() as f32;
-            for (i, name) in CREATIVE_TABS.iter().enumerate() {
-                let rect = egui::Rect::from_min_size(
-                    egui::pos2(px + i as f32 * tab_w, 8.0),
-                    egui::vec2(tab_w, 16.0),
-                );
-                let resp = ui.interact(rect, ui.id().with(("creative_tab", i)), egui::Sense::click());
-                let selected = state.tab == i;
-                let fill = if selected {
-                    Color32::from_rgb(96, 96, 96)
-                } else if resp.hovered() {
-                    Color32::from_rgb(72, 72, 72)
+            // ── Background: per-tab `tab_<name>.png` (195×136 region) ──
+            // egui-drawn MC-style bevel panel (no external texture).
+            let _ = sel;
+            crate::inventory_ui::draw_panel(ui, bg_rect);
+            ui.painter().rect_filled(bg_rect, 0.0, Color32::from_rgba_premultiplied(0, 0, 0, 24));
+
+            // ── Tab strip (26×32, 27px pitch, right-aligned columns) ──
+            for (i, tab) in visible.iter().enumerate() {
+                let x = if tab.aligned_right {
+                    left_pos + CREATIVE_W - 27.0 * (7 - tab.column) as f32 + 1.0
                 } else {
-                    Color32::from_rgb(52, 52, 52)
+                    left_pos + 27.0 * tab.column as f32
                 };
-                ui.painter().rect_filled(rect, 2.0, fill);
-                ui.painter().text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    *name,
-                    egui::FontId::proportional(9.0),
-                    if selected { Color32::WHITE } else { TEXT_MUTED },
+                let (y_draw, y_click) = match tab.row {
+                    crate::creative_tabs::TabRow::Top => (top_pos - 28.0, top_pos - 32.0),
+                    crate::creative_tabs::TabRow::Bottom => {
+                        (top_pos + CREATIVE_H - 4.0, top_pos + CREATIVE_H)
+                    }
+                };
+                let click_rect = egui::Rect::from_min_size(
+                    egui::pos2(x, y_click),
+                    egui::vec2(TAB_W, TAB_H),
                 );
+                let resp = ui.interact(
+                    click_rect,
+                    ui.id().with(("creative_tab", i)),
+                    egui::Sense::click(),
+                );
+                let selected = state.tab == i;
+                // Extended sprites: selected tab is drawn on top at the end
+                // (MC renders the selected tab last); we draw after the loop.
+                let sprite_state = if selected { "selected" } else { "unselected" };
+                let sprite = format!(
+                    "tabs/{}_{}_{}",
+                    if tab.row == crate::creative_tabs::TabRow::Top { "top" } else { "bottom" },
+                    sprite_state,
+                    (tab.column + 1).min(7),
+                );
+                let draw_rect = egui::Rect::from_min_size(
+                    egui::pos2(x, y_draw),
+                    egui::vec2(TAB_W, TAB_H),
+                );
+                let _ = sprite;
+                let fill = if selected {
+                    Color32::from_rgb(170, 170, 170)
+                } else if resp.hovered() {
+                    Color32::from_rgb(150, 150, 150)
+                } else {
+                    Color32::from_rgb(120, 120, 120)
+                };
+                ui.painter().rect_filled(draw_rect, 2.0, fill);
+                ui.painter().rect_stroke(draw_rect, 1.0, Stroke::new(1.0, Color32::from_rgb(90, 90, 90)));
+                // Tab icon: 16×16 centered at (x+5, y+8 ±1).
+                let icon_y = y_draw + 8.0
+                    + if tab.row == crate::creative_tabs::TabRow::Top { 1.0 } else { -1.0 };
+                let icon_rect = egui::Rect::from_min_size(
+                    egui::pos2(x + 5.0, icon_y),
+                    egui::vec2(ICON, ICON),
+                );
+                let tab_icon_ok = icons
+                    .map(|ic| ic.draw(ui, &tab.icon, icon_rect))
+                    .unwrap_or(false);
+                if !tab_icon_ok {
+                    // egui-drawn tab icon (colored block; textures are
+                    // unreliable here, see issue note).
+                    let color = crate::inventory_ui::item_color(&tab.icon);
+                    ui.painter().rect_filled(icon_rect.shrink(4.0), 2.0, color);
+                }
+                if resp.hovered() && !selected {
+                    if let Some(pos) = ui.ctx().pointer_latest_pos() {
+                        crate::tooltip::draw_tooltip(
+                            ui.ctx(),
+                            &[crate::tooltip::TooltipLine {
+                                text: tab.title.clone(),
+                                color: Color32::WHITE,
+                            }],
+                            pos,
+                        );
+                    }
+                }
                 if resp.clicked() {
                     state.tab = i;
                     state.scroll = 0.0;
+                    state.search.clear();
                 }
             }
 
-            // ── Search box (MC `SearchBox`) ──
-            ui.allocate_new_ui(
-                egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
-                    egui::pos2(px, 28.0),
-                    egui::vec2(176.0, 18.0),
-                )),
-                |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Search:").size(11.0).color(TEXT_MUTED));
+            // ── Search box (only on the SEARCH tab, MC 80×9 at 82,6) ──
+            let is_search = matches!(
+                sel.map(|t| t.kind),
+                Some(crate::creative_tabs::TabKind::Search)
+            );
+            if is_search {
+                ui.allocate_new_ui(
+                    egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
+                        egui::pos2(left_pos + 82.0, top_pos + 6.0),
+                        egui::vec2(80.0, 9.0),
+                    )),
+                    |ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut state.search)
-                                .desired_width(110.0)
-                                .font(egui::TextStyle::Monospace),
+                                .desired_width(80.0)
+                                .font(egui::TextStyle::Monospace)
+                                .text_color(Color32::WHITE),
                         );
-                    });
-                },
-            );
-
-            // ── Item list ──
-            let mut items: Vec<&ItemId> = item_registry.item_ids().collect();
-            let q = state.search.trim().to_lowercase();
-            items.sort_by(|a, b| {
-                item_registry
-                    .get(a)
-                    .map(|p| p.name.as_str())
-                    .unwrap_or("")
-                    .cmp(item_registry.get(b).map(|p| p.name.as_str()).unwrap_or(""))
-            });
-            items.retain(|id| {
-                let Some(props) = item_registry.get(id) else { return false };
-                if !q.is_empty() {
-                    props.name.to_lowercase().contains(&q) || id.0.to_lowercase().contains(&q)
-                } else {
-                    creative_tab(id, props) == state.tab
-                }
-            });
-
-            let grid_top = 52.0;
-            let cell = SLOT_SIZE + 2.0;
-            let cols = 9;
-            let grid_h = (avail.y - grid_top - 58.0).max(40.0);
-            let scroll_out = egui::ScrollArea::vertical()
-                .id_salt("creative_grid")
-                .max_height(grid_h)
-                .vertical_scroll_offset(state.scroll)
-                .show(ui, |ui| {
-                    ui.allocate_new_ui(
-                        egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
-                            egui::pos2(px, 0.0),
-                            egui::vec2(cols as f32 * cell, (items.len().div_ceil(cols)) as f32 * cell),
-                        )),
-                        |ui| {
-                            for (i, id) in items.iter().enumerate() {
-                                let col = i % cols;
-                                let row = i / cols;
-                                let rect = egui::Rect::from_min_size(
-                                    egui::pos2(px + col as f32 * cell, row as f32 * cell),
-                                    egui::vec2(SLOT_SIZE, SLOT_SIZE),
-                                );
-                                let resp =
-                                    ui.interact(rect, ui.id().with(("creative_item", id.0.clone())), egui::Sense::click());
-                                let color = crate::inventory_ui::item_color(&id.0);
-                                ui.painter().rect_filled(rect, 0.0, Color32::from_rgb(139, 139, 139));
-                                if resp.hovered() {
-                                    ui.painter().rect_filled(rect, 0.0, SLOT_HOVER);
-                                }
-                                ui.painter().rect_filled(rect.shrink(2.0), 2.0, color);
-                                let Some(props) = item_registry.get(id) else { continue };
-                                if resp.hovered() {
-                                    if let Some(pos) = ui.ctx().pointer_latest_pos() {
-                                        crate::tooltip::draw_tooltip(
-                                            ui.ctx(),
-                                            &[crate::tooltip::TooltipLine {
-                                                text: props.name.clone(),
-                                                color: Color32::WHITE,
-                                            }],
-                                            pos,
-                                        );
-                                    }
-                                }
-                                if resp.clicked() {
-                                    let shift = ui.input(|i| i.modifiers.shift);
-                                    creative_give(player, id, props, shift, selected_hotbar);
-                                }
-                            }
-                        },
-                    );
-                });
-            state.scroll = scroll_out.state.offset.y;
-
-            // ── Hotbar row (MC's creative hotbar strip) ──
-            let hotbar_y = avail.y - 34.0;
-            for col in 0..9 {
-                let idx = PlayerContainer::HOTBAR_START + col;
-                render_slot(
-                    ui,
-                    &mut player.container,
-                    idx,
-                    px + col as f32 * (SLOT_SIZE + 2.0),
-                    hotbar_y,
-                    item_registry,
+                    },
                 );
             }
-            render_carried(ui, &player.container);
+
+            // ── Item list for the current tab ──
+            // `items` = visible entry ids; `variants` runs parallel so the
+            // search page (whose entries come from every tab) can still
+            // build component stacks on click.
+            let mut items: Vec<String> = Vec::new();
+            let mut variants: Vec<Option<crate::creative_tabs::CreativeVariant>> = Vec::new();
+            let mut inventory_tab = false;
+            if let Some(tab) = sel {
+                match tab.kind {
+                    crate::creative_tabs::TabKind::Category => {
+                        for e in &tab.items {
+                            items.push(e.id.clone());
+                            variants.push(e.variant.clone());
+                        }
+                    }
+                    crate::creative_tabs::TabKind::Search => {
+                        let entries = tabs.search_entries();
+                        let q = state.search.trim().to_lowercase();
+                        if q.is_empty() {
+                            for e in &entries {
+                                items.push(e.id.clone());
+                                variants.push(e.variant.clone());
+                            }
+                        } else {
+                            // MC `creativeNameSearch` (and `#`-prefixed tag
+                            // search): matching is a substring of the display
+                            // name / id, lower-cased.
+                            let tag_mode = q.starts_with('#');
+                            let qq = q.trim_start_matches('#');
+                            for e in &entries {
+                                let id = &e.id;
+                                let path = id.trim_start_matches("minecraft:");
+                                let hit = if tag_mode {
+                                    path.contains(qq)
+                                } else {
+                                    let name = item_registry
+                                        .get(&ItemId::new(id))
+                                        .map(|p| p.name.to_lowercase())
+                                        .unwrap_or_default();
+                                    name.contains(qq) || path.contains(qq)
+                                };
+                                if hit {
+                                    items.push(id.clone());
+                                    variants.push(e.variant.clone());
+                                }
+                            }
+                        }
+                    }
+                    crate::creative_tabs::TabKind::Inventory => {
+                        inventory_tab = true;
+                    }
+                    crate::creative_tabs::TabKind::Hotbar => {}
+                }
+            }
+
+            // ── INVENTORY tab: the survival layout rearranged inside the
+            // creative panel (MC `CreativeModeInventoryScreen` slot layout:
+            // armor 2×2, offhand, main 3×9, hotbar + the destroy slot). ──
+            if inventory_tab {
+                let mut mc_point_slot = |ui: &egui::Ui, idx: usize, x: f32, y: f32| {
+                    let rect = egui::Rect::from_min_size(
+                        egui::pos2(left_pos + x, top_pos + y),
+                        egui::vec2(ICON, ICON),
+                    );
+                    ui.painter().rect_filled(rect, 0.0, Color32::from_rgb(139, 139, 139));
+                    let resp = ui.interact(
+                        rect,
+                        ui.id().with(("inv_tab_slot", idx)),
+                        egui::Sense::click(),
+                    );
+                    if resp.hovered() {
+                        ui.painter().rect_filled(rect, 0.0, SLOT_HOVER);
+                    }
+                    if let Some(s) = player.container.get_slot(idx) {
+                        if !s.is_empty() {
+                            let ok = icons.map(|ic| ic.draw(ui, &s.item.item.0, rect)).unwrap_or(false);
+                            if !ok {
+                                let color = crate::inventory_ui::item_color(&s.item.item.0);
+                                ui.painter().rect_filled(rect.shrink(2.0), 2.0, color);
+                            }
+                            if s.item.count > 1 {
+                                ui.painter().text(
+                                    rect.max - egui::vec2(1.0, 1.0),
+                                    egui::Align2::RIGHT_BOTTOM,
+                                    format!("{}", s.item.count),
+                                    egui::FontId::monospace(9.0),
+                                    Color32::WHITE,
+                                );
+                            }
+                        }
+                    }
+                    if resp.clicked() {
+                        let button = if ui.input(|i| i.modifiers.shift) { 0 } else { 0 };
+                        player.container.clicked(idx as i32, button, crate::container::ClickType::Pickup);
+                    }
+                };
+                // Armor 2×2: (feet, legs) then (chest, head) — MC coords.
+                let armor_xy = [(54.0, 6.0), (108.0, 6.0), (54.0, 33.0), (108.0, 33.0)];
+                for (k, (ax, ay)) in armor_xy.iter().enumerate() {
+                    // PlayerContainer armor 0=head..3=feet; MC creative shows
+                    // feet top-left, head bottom-right.
+                    let idx = PlayerContainer::ARMOR_START + (3 - k);
+                    mc_point_slot(ui, idx, *ax, *ay);
+                }
+                // Offhand (45) at (35, 20).
+                mc_point_slot(ui, PlayerContainer::OFFHAND_SLOT, 35.0, 20.0);
+                // Main inventory 3×9 at (9+l*18, 54+k*18).
+                for k in 0..3 {
+                    for l in 0..9 {
+                        let idx = PlayerContainer::INV_START + k * 9 + l;
+                        mc_point_slot(ui, idx, 9.0 + l as f32 * 18.0, 54.0 + k as f32 * 18.0);
+                    }
+                }
+                // Hotbar (9+k*18, 112).
+                for l in 0..9 {
+                    mc_point_slot(ui, PlayerContainer::HOTBAR_START + l, 9.0 + l as f32 * 18.0, 112.0);
+                }
+                // Destroy slot (173, 112) — MC `destroyItemSlot`: click
+                // swallows the carried stack, shift+click clears the
+                // inventory.
+                {
+                    let rect = egui::Rect::from_min_size(
+                        egui::pos2(left_pos + 173.0, top_pos + 112.0),
+                        egui::vec2(ICON, ICON),
+                    );
+                    let resp = ui.interact(rect, ui.id().with("inv_tab_trash"), egui::Sense::click());
+                    if resp.hovered() {
+                        ui.painter().rect_filled(rect, 0.0, SLOT_HOVER);
+                    }
+                    if resp.clicked() {
+                        if ui.input(|i| i.modifiers.shift) {
+                            for s in player.container.slots.iter_mut() {
+                                s.item = metavox_core::item::ItemStack::empty();
+                            }
+                            player.container.carried = metavox_core::item::ItemStack::empty();
+                        } else {
+                            player.container.carried = metavox_core::item::ItemStack::empty();
+                        }
+                    }
+                }
+            }
+
+            // ── Scroll math (MC `calculateRowCount` / `scrollTo`) ──
+            let n = items.len();
+            let can_scroll = n > CREATIVE_ROWS * CREATIVE_COLS;
+            let row_count = (n.div_ceil(CREATIVE_COLS) as i32 - CREATIVE_ROWS as i32).max(0) as f32;
+            if !can_scroll {
+                state.scroll = 0.0;
+            }
+            let scroll = state.scroll.clamp(0.0, 1.0);
+            let row_index = ((scroll * row_count).round() as usize).min((row_count as usize).max(0));
+            // Items visible in the 5×9 window, MC slot index = row*9+col.
+            let mut grid: Vec<Option<usize>> = Vec::with_capacity(45);
+            for r in 0..CREATIVE_ROWS {
+                for c in 0..CREATIVE_COLS {
+                    let idx = (row_index + r) * CREATIVE_COLS + c;
+                    grid.push(if idx < n { Some(idx) } else { None });
+                }
+            }
+
+            // ── Scrollbar (MC `insideScrollbar`, 12×15 knob) ──
+            if can_scroll {
+                let track = egui::Rect::from_min_size(
+                    egui::pos2(left_pos + 175.0, top_pos + 18.0),
+                    egui::vec2(SCROLLER_W, 112.0),
+                );
+                let knob_y = top_pos + 18.0 + scroll * (112.0 - SCROLLER_H);
+                let knob = egui::Rect::from_min_size(
+                    egui::pos2(left_pos + 175.0, knob_y),
+                    egui::vec2(SCROLLER_W, SCROLLER_H),
+                );
+                let resp = ui.interact(track, ui.id().with("creative_scroll"), egui::Sense::drag());
+                let _sprite = if can_scroll { "creative/scroller" } else { "creative/scroller_disabled" };
+                ui.painter().rect_filled(
+                    knob,
+                    0.0,
+                    Color32::from_rgb(120, 120, 120),
+                );
+                // Drag or wheel.
+                let mut new_scroll = state.scroll;
+                if resp.dragged() {
+                    let dy = resp.drag_delta().y;
+                    new_scroll = state.scroll + dy / (112.0 - SCROLLER_H);
+                }
+                let wheel = ui.input(|i| i.raw_scroll_delta.y);
+                if wheel != 0.0 {
+                    // MC `subtractInputFromScroll`: -d3/rowCount per notch.
+                    new_scroll = state.scroll - wheel / row_count;
+                }
+                state.scroll = new_scroll.clamp(0.0, 1.0);
+            }
+
+            // ── Item grid + hotbar row (MC coords 9+j*18 / 18+i*18, 9+k*18 / 112) ──
+            // (skipped on the INVENTORY tab — its survival layout is drawn
+            // above).
+            if !inventory_tab {
+            let slot = |ui: &egui::Ui, idx: usize, x: f32, y: f32, size: f32| {
+                // No gray base: the per-tab creative background texture draws
+                // the slot frames (legacy overlay removed).
+                let rect = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(size, size));
+                ui.painter().rect_filled(rect, 0.0, Color32::from_rgb(139, 139, 139));
+                let resp = ui.interact(rect, ui.id().with(("creative_slot", idx)), egui::Sense::click());
+                if resp.hovered() {
+                    ui.painter().rect_filled(rect, 0.0, SLOT_HOVER);
+                }
+                resp
+            };
+            for (i, entry) in grid.iter().enumerate() {
+                if let Some(src) = entry {
+                    let id = &items[*src];
+                    let variant = variants.get(*src).cloned().flatten();
+                    let col = i % CREATIVE_COLS;
+                    let row = i / CREATIVE_COLS;
+                    let rect = egui::Rect::from_min_size(
+                        egui::pos2(left_pos + 9.0 + col as f32 * 18.0, top_pos + 18.0 + row as f32 * 18.0),
+                        egui::vec2(ICON, ICON),
+                    );
+                    let resp = ui.interact(
+                        rect,
+                        ui.id().with(("creative_item", i)),
+                        egui::Sense::click(),
+                    );
+                    if resp.hovered() {
+                        ui.painter().rect_filled(rect, 0.0, SLOT_HOVER);
+                    }
+                    // Potion-family entries tint the liquid (MC potion colors).
+                    let potion = match &variant {
+                        Some(crate::creative_tabs::CreativeVariant::Potion(p)) => {
+                            crate::creative_tabs::potion_liquid_color(p)
+                        }
+                        _ => None,
+                    };
+                    let tint = potion.map(|rgb| {
+                        Color32::from_rgb(
+                            ((rgb >> 16) & 0xFF) as u8,
+                            ((rgb >> 8) & 0xFF) as u8,
+                            (rgb & 0xFF) as u8,
+                        )
+                    });
+                    let icon_ok = icons
+                        .map(|ic| match tint {
+                            Some(t) => ic.draw_tinted(ui, id, rect, t),
+                            None => ic.draw(ui, id, rect),
+                        })
+                        .unwrap_or(false);
+                    if !icon_ok {
+                        let color = crate::inventory_ui::item_color(id);
+                        ui.painter().rect_filled(rect.shrink(2.0), 2.0, color);
+                    }
+                    let props = item_registry.get(&ItemId::new(id));
+                    if resp.hovered() {
+                        if let Some(pos) = ui.ctx().pointer_latest_pos() {
+                            let name = props
+                                .map(|p| p.name.clone())
+                                .unwrap_or_else(|| item_icons_noop_humanize(id));
+                            crate::tooltip::draw_tooltip(
+                                ui.ctx(),
+                                &[crate::tooltip::TooltipLine {
+                                    text: name,
+                                    color: Color32::WHITE,
+                                }],
+                                pos,
+                            );
+                        }
+                    }
+                    if resp.clicked() {
+                        let shift = ui.input(|i| i.modifiers.shift);
+                        if let Some(props) = props {
+                            creative_give(
+                                player,
+                                &ItemId::new(id),
+                                props,
+                                shift,
+                                selected_hotbar,
+                                variant,
+                            );
+                        }
+                    }
+                } else {
+                    let col = i % CREATIVE_COLS;
+                    let row = i / CREATIVE_COLS;
+                    slot(ui, i, left_pos + 9.0 + col as f32 * 18.0, top_pos + 18.0 + row as f32 * 18.0, ICON);
+                }
+            }
+
+            // Hotbar row (MC y=112, slot x = 9+k*18).
+            for k in 0..9 {
+                let idx = PlayerContainer::HOTBAR_START + k;
+                let rect = egui::Rect::from_min_size(
+                    egui::pos2(left_pos + 9.0 + k as f32 * 18.0, top_pos + 112.0),
+                    egui::vec2(ICON, ICON),
+                );
+                ui.painter().rect_filled(rect, 0.0, Color32::from_rgb(139, 139, 139));
+                let resp = ui.interact(rect, ui.id().with(("creative_hotbar", k)), egui::Sense::click());
+                if resp.hovered() {
+                    ui.painter().rect_filled(rect, 0.0, SLOT_HOVER);
+                }
+                if let Some(s) = player.container.get_slot(idx) {
+                    if !s.is_empty() {
+                        let ok = icons.map(|ic| ic.draw(ui, &s.item.item.0, rect)).unwrap_or(false);
+                        if !ok {
+                            let color = crate::inventory_ui::item_color(&s.item.item.0);
+                            ui.painter().rect_filled(rect.shrink(2.0), 2.0, color);
+                        }
+                        if s.item.count > 1 {
+                            ui.painter().text(
+                                rect.max - egui::vec2(1.0, 1.0),
+                                egui::Align2::RIGHT_BOTTOM,
+                                format!("{}", s.item.count),
+                                egui::FontId::monospace(9.0),
+                                Color32::WHITE,
+                            );
+                        }
+                    }
+                }
+                if resp.clicked() {
+                    // Left-click on the creative hotbar slot picks it up /
+                    // places the carried stack (MC `doClick` PICKUP).
+                    player.container.clicked(idx as i32, 0, crate::container::ClickType::Pickup);
+                }
+            }
+            } // !inventory_tab (grid + hotbar)
+
+            // Carried (cursor) stack renders in every tab.
+            crate::inventory_ui::render_carried(ui, &player.container, icons);
 
             if esc_closes(ctx) {
                 action = InventoryAction::Close;
@@ -5470,17 +5840,115 @@ pub fn render_creative_screen(
     action
 }
 
+/// Title-case helper for items without registry metadata (display fallback).
+fn item_icons_noop_humanize(id: &str) -> String {
+    let path = id.trim_start_matches("minecraft:");
+    path.split('_')
+        .map(|w| {
+            let mut c = w.chars();
+            match c.next() {
+                Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// MC `CreativeModeInventoryScreen` click-to-give: the item lands on the
 /// cursor as a full stack (or replaces an existing cursor stack), and with
-/// shift it is placed into the selected hotbar slot.
+/// shift it is placed into the selected hotbar slot. Component variants
+/// (potions, fireworks, stews, enchanted books, …) are applied like the
+/// vanilla `generate*` helpers.
 fn creative_give(
     player: &mut PlayerContainer,
     id: &ItemId,
     props: &metavox_core::item::ItemProperties,
     to_hotbar: bool,
     selected_hotbar: usize,
+    variant: Option<crate::creative_tabs::CreativeVariant>,
 ) {
-    let stack = ItemStack::new(id.clone(), props.max_stack_size.max(1));
+    use metavox_core::component::{
+        ComponentType, ComponentValue, EnchantmentsComponent, FireworksComponent,
+        PotionContentsComponent, SuspiciousStewEffect,
+    };
+    let mut stack = ItemStack::new(id.clone(), props.max_stack_size.max(1));
+    if let Some(v) = variant {
+        match v {
+            crate::creative_tabs::CreativeVariant::Potion(p) => {
+                stack.components.set(
+                    ComponentType::PotionContents,
+                    ComponentValue::PotionContents(PotionContentsComponent {
+                        potion: Some(format!("minecraft:{p}")),
+                        custom_color: None,
+                        custom_effects: Vec::new(),
+                    }),
+                );
+            }
+            crate::creative_tabs::CreativeVariant::Firework(flight) => {
+                stack.components.set(
+                    ComponentType::Fireworks,
+                    ComponentValue::Fireworks(FireworksComponent {
+                        flight_duration: flight,
+                        explosions: Vec::new(),
+                    }),
+                );
+            }
+            crate::creative_tabs::CreativeVariant::SuspiciousStew(flower) => {
+                if let Some((effect, duration)) =
+                    crate::creative_tabs::stew_effect_for(&flower)
+                {
+                    stack.components.set(
+                        ComponentType::SuspiciousStewEffects,
+                        ComponentValue::SuspiciousStewEffects(vec![SuspiciousStewEffect {
+                            effect: effect.to_string(),
+                            duration,
+                        }]),
+                    );
+                }
+            }
+            crate::creative_tabs::CreativeVariant::EnchantedBook(name) => {
+                let mut levels = std::collections::HashMap::new();
+                levels.insert(
+                    format!("minecraft:{name}"),
+                    crate::creative_tabs::enchant_max_level(&name),
+                );
+                stack.components.set(
+                    ComponentType::StoredEnchantments,
+                    ComponentValue::StoredEnchantments(EnchantmentsComponent {
+                        enchantments: levels,
+                        show_in_tooltip: true,
+                    }),
+                );
+            }
+            crate::creative_tabs::CreativeVariant::Ominous(amp) => {
+                stack.components.set(
+                    ComponentType::OminousBottleAmplifier,
+                    ComponentValue::OminousBottleAmplifier(amp),
+                );
+            }
+            crate::creative_tabs::CreativeVariant::GoatHorn(inst) => {
+                stack.components.set(
+                    ComponentType::Instrument,
+                    ComponentValue::Instrument(format!("minecraft:{inst}")),
+                );
+            }
+            crate::creative_tabs::CreativeVariant::Painting(var) => {
+                stack.components.set(
+                    ComponentType::PaintingVariant,
+                    ComponentValue::PaintingVariant(format!("minecraft:{var}")),
+                );
+            }
+            crate::creative_tabs::CreativeVariant::Light(level) => {
+                stack.components.set(
+                    ComponentType::LightLevel,
+                    ComponentValue::LightLevel(level),
+                );
+            }
+            crate::creative_tabs::CreativeVariant::TestBlock(_)
+            | crate::creative_tabs::CreativeVariant::OminousBanner => {}
+        }
+    }
     if to_hotbar {
         player.place_in_hotbar(selected_hotbar, stack);
     } else {
@@ -5675,6 +6143,8 @@ pub fn render_anvil_screen(
     player: &mut PlayerContainer,
     item_registry: &metavox_core::item::ItemRegistry,
     reg: &metavox_core::enchant::EnchantmentRegistry,
+    icons: Option<&crate::item_icons::ItemIcons>,
+    gui: Option<&crate::gui_tex::GuiTex>,
 ) -> InventoryAction {
     let mut slots: Vec<Slot> = Vec::with_capacity(39);
     slots.push(Slot::new().with_stack(state.slots[0].clone())); // 0 left
@@ -5690,11 +6160,12 @@ pub fn render_anvil_screen(
     const INV_START: usize = 3;
     const HOTBAR_START: usize = 30;
 
-    let action = container_frame(ctx, "Anvil", 176.0, 166.0, |ui, origin| {
+    let action = container_frame(ctx, "Anvil", 176.0, 166.0, gui, Some("container/anvil"), |ui, origin| {
         let mut action = InventoryAction::None;
         let (px, py) = (origin.x, origin.y);
-        render_slot(ui, &mut container, 0, px + 8.0, py + 18.0, item_registry);
-        render_slot(ui, &mut container, 1, px + 44.0, py + 18.0, item_registry);
+        // MC `AnvilMenu` ItemCombiner slots: (27,47)/(76,47)/result (134,47).
+        render_slot(ui, &mut container, 0, px + 27.0, py + 47.0, item_registry, icons);
+        render_slot(ui, &mut container, 1, px + 76.0, py + 47.0, item_registry, icons);
         ui.painter().text(
             egui::Pos2::new(px + 66.0, py + 18.0 + SLOT_SIZE / 2.0),
             egui::Align2::LEFT_CENTER,
@@ -5702,7 +6173,7 @@ pub fn render_anvil_screen(
             egui::FontId::proportional(14.0),
             crate::inventory_ui::TEXT_DARK,
         );
-        render_slot(ui, &mut container, 2, px + 98.0, py + 18.0, item_registry);
+        render_slot(ui, &mut container, 2, px + 98.0, py + 18.0, item_registry, icons);
 
         // Rename text field (MC `AnvilScreen` name box).
         ui.allocate_new_ui(
@@ -5750,8 +6221,8 @@ pub fn render_anvil_screen(
             );
         }
 
-        render_player_slots(ui, &mut container, INV_START, HOTBAR_START, px + 8.0, py + 84.0, item_registry);
-        render_carried(ui, &container);
+        render_player_slots(ui, &mut container, INV_START, HOTBAR_START, px + 8.0, py + 84.0, item_registry, icons);
+        render_carried(ui, &container, icons);
         if esc_closes(ctx) {
             action = InventoryAction::Close;
         }
@@ -5864,6 +6335,8 @@ pub fn render_cartography_screen(
     player: &mut PlayerContainer,
     item_registry: &metavox_core::item::ItemRegistry,
     maps: &[crate::server::maps::ClientMapData],
+    icons: Option<&crate::item_icons::ItemIcons>,
+    gui: Option<&crate::gui_tex::GuiTex>,
 ) -> InventoryAction {
     let mut slots: Vec<Slot> = Vec::with_capacity(39);
     slots.push(Slot::new().with_stack(state.slots[0].clone())); // 0 map
@@ -5879,19 +6352,13 @@ pub fn render_cartography_screen(
     const INV_START: usize = 3;
     const HOTBAR_START: usize = 30;
 
-    let action = container_frame(ctx, "Cartography Table", 176.0, 166.0, |ui, origin| {
+    let action = container_frame(ctx, "Cartography Table", 176.0, 166.0, gui, Some("container/cartography_table"), |ui, origin| {
         let mut action = InventoryAction::None;
         let (px, py) = (origin.x, origin.y);
-        render_slot(ui, &mut container, 0, px + 8.0, py + 18.0, item_registry);
-        render_slot(ui, &mut container, 1, px + 44.0, py + 18.0, item_registry);
-        ui.painter().text(
-            egui::Pos2::new(px + 66.0, py + 18.0 + SLOT_SIZE / 2.0),
-            egui::Align2::LEFT_CENTER,
-            "→",
-            egui::FontId::proportional(14.0),
-            crate::inventory_ui::TEXT_DARK,
-        );
-        render_slot(ui, &mut container, 2, px + 98.0, py + 18.0, item_registry);
+        // MC `CartographyTableMenu`: map (15,15), paper (15,52), result (145,39).
+        render_slot(ui, &mut container, 0, px + 15.0, py + 15.0, item_registry, icons);
+        render_slot(ui, &mut container, 1, px + 15.0, py + 52.0, item_registry, icons);
+        render_slot(ui, &mut container, 2, px + 145.0, py + 39.0, item_registry, icons);
 
         // Preview hint (MC shows the zoomed/locked map in the result slot).
         if !state.output.is_empty() {
@@ -5909,8 +6376,8 @@ pub fn render_cartography_screen(
             );
         }
 
-        render_player_slots(ui, &mut container, INV_START, HOTBAR_START, px + 8.0, py + 84.0, item_registry);
-        render_carried(ui, &container);
+        render_player_slots(ui, &mut container, INV_START, HOTBAR_START, px + 8.0, py + 84.0, item_registry, icons);
+        render_carried(ui, &container, icons);
         if esc_closes(ctx) {
             action = InventoryAction::Close;
         }
@@ -6047,6 +6514,8 @@ pub fn render_smithing_screen(
     state: &mut SmithingState,
     player: &mut PlayerContainer,
     item_registry: &metavox_core::item::ItemRegistry,
+    icons: Option<&crate::item_icons::ItemIcons>,
+    gui: Option<&crate::gui_tex::GuiTex>,
 ) -> InventoryAction {
     let mut slots: Vec<Slot> = Vec::with_capacity(40);
     slots.push(Slot::new().with_stack(state.slots[0].clone())); // 0 template
@@ -6063,21 +6532,15 @@ pub fn render_smithing_screen(
     const INV_START: usize = 4;
     const HOTBAR_START: usize = 31;
 
-    let action = container_frame(ctx, "Smithing Table", 176.0, 166.0, |ui, origin| {
+    let action = container_frame(ctx, "Smithing Table", 176.0, 166.0, gui, Some("container/smithing_table"), |ui, origin| {
         let mut action = InventoryAction::None;
         let (px, py) = (origin.x, origin.y);
-        // Template (left column), base (middle), addition (right).
-        render_slot(ui, &mut container, 0, px + 8.0, py + 18.0, item_registry);
-        render_slot(ui, &mut container, 1, px + 44.0, py + 18.0, item_registry);
-        render_slot(ui, &mut container, 2, px + 80.0, py + 18.0, item_registry);
-        ui.painter().text(
-            egui::Pos2::new(px + 98.0, py + 18.0 + SLOT_SIZE / 2.0),
-            egui::Align2::LEFT_CENTER,
-            "→",
-            egui::FontId::proportional(14.0),
-            crate::inventory_ui::TEXT_DARK,
-        );
-        render_slot(ui, &mut container, 3, px + 110.0, py + 18.0, item_registry);
+        // MC `SmithingMenu` ItemCombiner slots: (8,48)/(26,48)/(44,48),
+        // result (98,48).
+        render_slot(ui, &mut container, 0, px + 8.0, py + 48.0, item_registry, icons);
+        render_slot(ui, &mut container, 1, px + 26.0, py + 48.0, item_registry, icons);
+        render_slot(ui, &mut container, 2, px + 44.0, py + 48.0, item_registry, icons);
+        render_slot(ui, &mut container, 3, px + 98.0, py + 48.0, item_registry, icons);
         if container.slots[0].item.is_empty() {
             ui.painter().text(
                 egui::Pos2::new(px + 8.0, py + 38.0),
@@ -6087,8 +6550,8 @@ pub fn render_smithing_screen(
                 Color32::from_rgb(120, 120, 120),
             );
         }
-        render_player_slots(ui, &mut container, INV_START, HOTBAR_START, px + 8.0, py + 84.0, item_registry);
-        render_carried(ui, &container);
+        render_player_slots(ui, &mut container, INV_START, HOTBAR_START, px + 8.0, py + 84.0, item_registry, icons);
+        render_carried(ui, &container, icons);
         if esc_closes(ctx) {
             action = InventoryAction::Close;
         }
@@ -6170,6 +6633,8 @@ pub fn render_crafter_screen(
     player: &mut PlayerContainer,
     item_registry: &metavox_core::item::ItemRegistry,
     recipes: &metavox_core::recipe::RecipeManager,
+    icons: Option<&crate::item_icons::ItemIcons>,
+    gui: Option<&crate::gui_tex::GuiTex>,
 ) -> InventoryAction {
     let mut slots: Vec<Slot> = Vec::with_capacity(46);
     for i in 0..9 {
@@ -6185,26 +6650,27 @@ pub fn render_crafter_screen(
     const INV_START: usize = 9;
     const HOTBAR_START: usize = 36;
 
-    let action = container_frame(ctx, "Crafter", 176.0, 166.0, |ui, origin| {
+    let action = container_frame(ctx, "Crafter", 176.0, 166.0, gui, Some("container/crafter"), |ui, origin| {
         let mut action = InventoryAction::None;
         let (px, py) = (origin.x, origin.y);
-        let x0 = px + 8.0;
+        // MC `CrafterMenu`: 3×3 grid at (29,17) 18px apart; result (134,35).
         for row in 0..3 {
             for col in 0..3 {
                 render_slot(
                     ui,
                     &mut container,
                     row * 3 + col,
-                    x0 + col as f32 * (SLOT_SIZE + 1.0),
-                    py + 18.0 + row as f32 * (SLOT_SIZE + 1.0),
+                    px + 29.0 + col as f32 * 18.0,
+                    py + 17.0 + row as f32 * 18.0,
                     item_registry,
+                    icons,
                 );
             }
         }
-        // Preview pane (MC CrafterScreen has no result slot — the crafted
-        // item ejects on the redstone pulse; this is a read-only preview).
+        // Preview pane (MC `CrafterScreen` result slot at 134,35 — crafted
+        // items eject on the redstone pulse; this is a read-only preview).
         let prev_rect = egui::Rect::from_min_size(
-            egui::pos2(px + 130.0, py + 24.0),
+            egui::pos2(px + 134.0, py + 35.0),
             egui::vec2(SLOT_SIZE, SLOT_SIZE),
         );
         ui.painter().rect_filled(prev_rect, 0.0, Color32::from_rgb(139, 139, 139));
@@ -6227,8 +6693,8 @@ pub fn render_crafter_screen(
             crate::inventory_ui::TEXT_DARK,
         );
 
-        render_player_slots(ui, &mut container, INV_START, HOTBAR_START, px + 8.0, py + 84.0, item_registry);
-        render_carried(ui, &container);
+        render_player_slots(ui, &mut container, INV_START, HOTBAR_START, px + 8.0, py + 84.0, item_registry, icons);
+        render_carried(ui, &container, icons);
         if esc_closes(ctx) {
             action = InventoryAction::Close;
         }

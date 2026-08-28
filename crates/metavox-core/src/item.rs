@@ -517,6 +517,20 @@ pub struct ItemRegistry {
     block_to_item: HashMap<u16, ItemId>,
 }
 
+/// Display-name for a bare vanilla id path (`iron_pickaxe` → `Iron Pickaxe`).
+fn humanize_item_id(path: &str) -> String {
+    path.split('_')
+        .map(|word| {
+            let mut c = word.chars();
+            match c.next() {
+                Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 impl ItemRegistry {
     pub fn new() -> Self {
         let mut registry = ItemRegistry {
@@ -533,6 +547,26 @@ impl ItemRegistry {
             self.block_to_item.insert(block_id, id.clone());
         }
         self.items.insert(id, props);
+    }
+
+    /// Register any ids from the vanilla item set that are not yet present,
+    /// with sensible defaults (humanized display name, max stack 64). This
+    /// turns the hand-maintained registry into the full 1.21.11 item set
+    /// without disturbing the curated properties of already-known items.
+    pub fn register_vanilla_missing(&mut self, ids: &[String]) {
+        for path in ids {
+            let id = ItemId::new(&format!("minecraft:{path}"));
+            if self.items.contains_key(&id) {
+                continue;
+            }
+            self.register(
+                id,
+                ItemProperties {
+                    name: humanize_item_id(path),
+                    ..Default::default()
+                },
+            );
+        }
     }
 
     /// Get item properties.

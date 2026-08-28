@@ -241,6 +241,17 @@ pub struct Game {
 
     // Item registry for block placement.
     item_registry: metavox_core::item::ItemRegistry,
+    /// MC-style inventory item icons (vanilla textures, one atlas).
+    item_icons: Option<crate::item_icons::ItemIcons>,
+    /// Vanilla creative mode tabs (1.21.11 definitions).
+    creative_tabs: crate::creative_tabs::CreativeTabs,
+    /// MC GUI sprites (container/creative backgrounds, tabs, scroller).
+    gui_tex: Option<crate::gui_tex::GuiTex>,
+    /// Last applied egui zoom factor (MC GuiScale). Written only when the
+    /// framebuffer size actually changes, so per-frame displayscale/pixels-
+    /// per-point jitter cannot flip the UI size every frame.
+    gui_zoom: f32,
+
 
     // Inventory container state (opened with E key).
     inventory_container: Option<crate::container::PlayerContainer>,
@@ -604,6 +615,29 @@ impl LoadingState {
     }
 }
 
+/// Close a container screen: write the container back into the player
+    /// Close a container screen: write the container back into the player
+/// inventory, then return the cursor stack to the inventory (MC
+/// `AbstractContainerMenu.removed` → `dropOrPlaceInInventory`). The server
+/// receives the full inventory snapshot. A free function so close paths can
+/// pass the container alongside disjoint `self` field borrows.
+fn write_back_inventory(
+    container: &mut crate::container::PlayerContainer,
+    cached_inventory: &metavox_entity::PlayerInventory,
+    server: Option<&dyn crate::server::ServerBackend>,
+) {
+    let mut inv = cached_inventory.clone();
+    container.to_inventory(&mut inv);
+    let carried = container.container.on_close();
+    if !carried.is_empty() {
+        inv.add_item(carried);
+    }
+    if let Some(server) = server {
+        server.send(crate::server::ServerCommand::SetInventory(inv));
+    }
+}
+
+
 impl Game {
     fn new(window: Arc<Window>) -> Self {
         let egui_ctx = egui::Context::default();
@@ -742,6 +776,10 @@ impl Game {
             raining: false,
             thundering: false,
             item_registry: metavox_core::item::ItemRegistry::new(),
+            item_icons: None,
+            creative_tabs: crate::creative_tabs::CreativeTabs::load(),
+            gui_tex: None,
+            gui_zoom: 1.0,
             block_registry: metavox_core::registry::BlockRegistry::new(),
             inventory_container: None,
             game_mode: GameMode::Survival,
@@ -931,6 +969,107 @@ impl Game {
 
         self.advancement_manager = metavox_core::advancement::AdvancementManager::from_resources(&rm);
         tracing::info!("Loaded {} advancements", self.advancement_manager.advancements.len());
+
+        // ── Full vanilla item set + MC-style inventory icons ──
+        // Enumerate `assets/minecraft/items/*.json` (1.21.11 has one binding
+        // file per item — a complete item-id list), register any id the
+        // hand-maintained registry lacks, then bake the icon atlas.
+        let mut vanilla_ids: Vec<String> = Vec::new();
+        let items_dir = std::path::Path::new(&asset_dir).join("items");
+        if let Ok(rd) = std::fs::read_dir(&items_dir) {
+            for e in rd.flatten() {
+                let fname = e.file_name().to_string_lossy().to_string();
+                if let Some(stem) = fname.strip_suffix(".json") {
+                    vanilla_ids.push(stem.to_string());
+                }
+            }
+        }
+        vanilla_ids.sort();
+        let before = self.item_registry.item_ids().count();
+        self.item_registry.register_vanilla_missing(&vanilla_ids);
+        let after = self.item_registry.item_ids().count();
+        tracing::info!(
+            "Vanilla item set: {} ids ({}+{}), {} icons at {}",
+            after,
+            before,
+            after - before,
+            vanilla_ids.len(),
+            asset_dir
+        );
+        let mut icons = crate::item_icons::ItemIcons::build(&assets, &vanilla_ids);
+        icons.upload(&self.egui_ctx);
+        tracing::info!(
+            "item_icons: built {} icons, atlas {}x{}, handle={:?}",
+            icons.icon_count(),
+            icons.atlas_size()[0],
+            icons.atlas_size()[1],
+            icons.texture_id(),
+        );
+        self.item_icons = Some(icons);
+
+        // ── MC GUI sprites (container backgrounds, creative tabs, scroller) ──
+        let mut gui_named: Vec<(String, String)> = vec![
+            ("container/inventory".to_string(), "textures/gui/container/inventory.png".to_string()),
+            ("container/crafting_table".to_string(), "textures/gui/container/crafting_table.png".to_string()),
+            ("container/generic_54".to_string(), "textures/gui/container/generic_54.png".to_string()),
+            ("creative/tab_items".to_string(), "textures/gui/container/creative_inventory/tab_items.png".to_string()),
+            ("creative/tab_item_search".to_string(), "textures/gui/container/creative_inventory/tab_item_search.png".to_string()),
+            ("creative/tab_inventory".to_string(), "textures/gui/container/creative_inventory/tab_inventory.png".to_string()),
+            ("creative/scroller".to_string(), "textures/gui/sprites/container/creative_inventory/scroller.png".to_string()),
+            ("creative/scroller_disabled".to_string(), "textures/gui/sprites/container/creative_inventory/scroller_disabled.png".to_string()),
+        ];
+        for row in ["top", "bottom"] {
+            for st in ["selected", "unselected"] {
+                for n in 1..=7 {
+                    gui_named.push((
+                        format!("tabs/{row}_{st}_{n}"),
+                        format!(
+                            "textures/gui/sprites/container/creative_inventory/tab_{row}_{st}_{n}.png"
+                        ),
+                    ));
+                }
+            }
+        }
+        // Furnace family + other container backgrounds and progress sprites.
+        for (name, path) in [
+            ("container/furnace", "textures/gui/container/furnace.png"),
+            ("container/blast_furnace", "textures/gui/container/blast_furnace.png"),
+            ("container/smoker", "textures/gui/container/smoker.png"),
+            ("container/anvil", "textures/gui/container/anvil.png"),
+            ("container/grindstone", "textures/gui/container/grindstone.png"),
+            ("container/stonecutter", "textures/gui/container/stonecutter.png"),
+            ("container/loom", "textures/gui/container/loom.png"),
+            ("container/enchanting_table", "textures/gui/container/enchanting_table.png"),
+            ("container/brewing_stand", "textures/gui/container/brewing_stand.png"),
+            ("container/beacon", "textures/gui/container/beacon.png"),
+            ("container/cartography_table", "textures/gui/container/cartography_table.png"),
+            ("container/smithing_table", "textures/gui/container/smithing_table.png"),
+            ("container/crafter", "textures/gui/container/crafter.png"),
+            ("container/villager", "textures/gui/container/villager.png"),
+            ("container/hopper", "textures/gui/container/hopper.png"),
+            ("container/dispenser", "textures/gui/container/dispenser.png"),
+            ("container/horse", "textures/gui/container/horse.png"),
+            ("furnace/lit_progress", "textures/gui/sprites/container/furnace/lit_progress.png"),
+            ("furnace/burn_progress", "textures/gui/sprites/container/furnace/burn_progress.png"),
+        ] {
+            gui_named.push((name.to_string(), path.to_string()));
+        }
+        let gui_refs: Vec<(&str, &str)> =
+            gui_named.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        let mut gui_tex = crate::gui_tex::GuiTex::build(&assets, &gui_refs);
+        tracing::info!(
+            "Built GUI sprite atlas: {} sprites, {}x{} px",
+            gui_tex.sprite_count(),
+            gui_tex.atlas_size()[0],
+            gui_tex.atlas_size()[1]
+        );
+        gui_tex.upload(&self.egui_ctx);
+        tracing::info!(
+            "GUI atlas upload: texture_id={:?} inv_region={:?}",
+            gui_tex.texture_id(),
+            gui_tex.region("container/inventory").map(|r| r.uv),
+        );
+        self.gui_tex = Some(gui_tex);
 
         // Resolve models first so we can discover which textures are needed
         let mut model_resolver = ModelResolver::new(&assets);
@@ -2649,13 +2788,15 @@ impl Game {
         };
         let debug_info = if self.debug_overlay { Some(self.get_debug_info()) } else { None };
 
-        // MC GUI scale: egui zoom factor scales all widgets, fonts and input
-        // mapping uniformly. 0 = auto (2×, like MC's default on 1080p).
-        let zoom = match self.options.gui_scale {
-            0 => 2.0f32,
-            n => n as f32,
-        };
-        self.egui_ctx.options_mut(|o| o.zoom_factor = zoom);
+        // MC GUI scale (Window.calculateScale): `guiScale=0` (auto) picks the
+        // largest `j` with `floor(w/(j+1)) >= 320 && floor(h/(j+1)) >= 240`;
+        // a user value stops the ascent at `j == user`. egui's zoom factor
+        // then scales every widget/font/icon uniformly, same as MC's
+        // guiScaledWidth/Height model (GUI logical resolution = size/j).
+        // Recomputing every frame would let displayscale jitter flip the UI
+        // size (flickering menus); update only when the framebuffer size
+        // moved.
+        self.update_gui_zoom();
 
         let full_output = self.egui_ctx.run(raw_input, |ctx| {
             match screen {
@@ -2886,19 +3027,34 @@ impl Game {
                             container,
                             &self.item_registry,
                             &self.recipe_manager,
-                            &self.recipe_book,
+                            &mut self.recipe_book,
                             &self.item_tags,
                             &mut self.recipe_book_open,
+                            self.item_icons.as_ref(),
+                            self.gui_tex.as_ref(),
                         );
-                        if matches!(action, crate::inventory_ui::InventoryAction::Close) {
-                            let mut inv = self.cached_snapshot.inventory.clone();
-                            container.to_inventory(&mut inv);
-                            if let Some(ref server) = self.server {
-                                server.send(crate::server::ServerCommand::SetInventory(inv));
+                        match action {
+                            crate::inventory_ui::InventoryAction::Close => {
+                                if let Some(mut container_owned) = self.inventory_container.take() {
+                                    write_back_inventory(
+                                        &mut container_owned,
+                                        &self.cached_snapshot.inventory,
+                                        self.server.as_deref(),
+                                    );
+                                }
+                                screen = AppScreen::Playing;
+                                set_cursor = Some(true);
                             }
-                            self.inventory_container = None;
-                            screen = AppScreen::Playing;
-                            set_cursor = Some(true);
+                            // MC `InventoryScreen` green hand button → the
+                            // creative inventory (only when in creative).
+                            crate::inventory_ui::InventoryAction::OpenCreative => {
+                                self.creative_state.tab = 0;
+                                self.creative_state.search.clear();
+                                self.creative_state.scroll = 0.0;
+                                screen = AppScreen::CreativeInventory;
+                                set_cursor = Some(false);
+                            }
+                            _ => {}
                         }
                     } else {
                         screen = AppScreen::Playing;
@@ -2907,12 +3063,20 @@ impl Game {
                 AppScreen::CraftingTable => {
                     let mut close_crafting = false;
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        let (give_back, close, crafted) = crate::crafting_ui::render_crafting_ui(
+                        let snap = crate::crafting_ui::render_crafting_ui(
                             ui,
                             &mut self.crafting_state,
                             &self.recipe_manager,
                             &self.cached_snapshot.maps,
+                            &self.item_registry,
+                            &self.item_tags,
+                            &self.cached_snapshot.inventory,
+                            self.item_icons.as_ref(),
+                            self.gui_tex.as_ref(),
                         );
+                        let give_back = snap.give_back;
+                        let close = snap.close;
+                        let crafted = snap.crafted;
                         // MC `ItemStack.onCraftedBy` → ITEM_CRAFTED.
                         if !crafted.is_empty() {
                             if let Some(ref server) = self.server {
@@ -2990,14 +3154,12 @@ impl Game {
                         &self.recipe_manager,
                         self.inventory_container.as_mut().unwrap(),
                         &self.item_registry,
+                        self.item_icons.as_ref(),
+                        self.gui_tex.as_ref(),
                     );
                     if matches!(action, crate::inventory_ui::InventoryAction::Close) {
                         if let Some(container) = self.inventory_container.as_mut() {
-                            let mut inv = self.cached_snapshot.inventory.clone();
-                            container.to_inventory(&mut inv);
-                            if let Some(ref server) = self.server {
-                                server.send(crate::server::ServerCommand::SetInventory(inv));
-                            }
+                            write_back_inventory(container, &self.cached_snapshot.inventory, self.server.as_deref());
                             container.from_inventory(&self.cached_snapshot.inventory);
                         }
                         screen = AppScreen::Playing;
@@ -3034,14 +3196,12 @@ impl Game {
                         ctx,
                         self.block_container_ui.as_mut().unwrap(),
                         &self.item_registry,
+                     self.item_icons.as_ref(),
+                    self.gui_tex.as_ref(),
                     );
                     if matches!(action, crate::inventory_ui::InventoryAction::Close) {
                         if let Some(container) = self.inventory_container.as_mut() {
-                            let mut inv = self.cached_snapshot.inventory.clone();
-                            container.to_inventory(&mut inv);
-                            if let Some(ref server) = self.server {
-                                server.send(crate::server::ServerCommand::SetInventory(inv));
-                            }
+                            write_back_inventory(container, &self.cached_snapshot.inventory, self.server.as_deref());
                             container.from_inventory(&self.cached_snapshot.inventory);
                         }
                         self.block_container_ui = None;
@@ -3060,14 +3220,12 @@ impl Game {
                         self.merchant_state.as_mut().unwrap(),
                         self.inventory_container.as_mut().unwrap(),
                         &self.item_registry,
+                     self.item_icons.as_ref(),
+                    self.gui_tex.as_ref(),
                     );
                     if matches!(action, crate::inventory_ui::InventoryAction::Close) {
                         if let Some(container) = self.inventory_container.as_mut() {
-                            let mut inv = self.cached_snapshot.inventory.clone();
-                            container.to_inventory(&mut inv);
-                            if let Some(ref server) = self.server {
-                                server.send(crate::server::ServerCommand::SetInventory(inv));
-                            }
+                            write_back_inventory(container, &self.cached_snapshot.inventory, self.server.as_deref());
                             container.from_inventory(&self.cached_snapshot.inventory);
                         }
                         self.merchant_state = None;
@@ -3082,14 +3240,12 @@ impl Game {
                         &self.enchant_registry,
                         self.inventory_container.as_mut().unwrap(),
                         &self.item_registry,
+                     self.item_icons.as_ref(),
+                    self.gui_tex.as_ref(),
                     );
                     if matches!(action, crate::inventory_ui::InventoryAction::Close) {
                         if let Some(container) = self.inventory_container.as_mut() {
-                            let mut inv = self.cached_snapshot.inventory.clone();
-                            container.to_inventory(&mut inv);
-                            if let Some(ref server) = self.server {
-                                server.send(crate::server::ServerCommand::SetInventory(inv));
-                            }
+                            write_back_inventory(container, &self.cached_snapshot.inventory, self.server.as_deref());
                             container.from_inventory(&self.cached_snapshot.inventory);
                         }
                         screen = AppScreen::Playing;
@@ -3104,14 +3260,12 @@ impl Game {
                         &self.item_tags,
                         self.inventory_container.as_mut().unwrap(),
                         &self.item_registry,
+                     self.item_icons.as_ref(),
+                    self.gui_tex.as_ref(),
                     );
                     if matches!(action, crate::inventory_ui::InventoryAction::Close) {
                         if let Some(container) = self.inventory_container.as_mut() {
-                            let mut inv = self.cached_snapshot.inventory.clone();
-                            container.to_inventory(&mut inv);
-                            if let Some(ref server) = self.server {
-                                server.send(crate::server::ServerCommand::SetInventory(inv));
-                            }
+                            write_back_inventory(container, &self.cached_snapshot.inventory, self.server.as_deref());
                             container.from_inventory(&self.cached_snapshot.inventory);
                         }
                         screen = AppScreen::Playing;
@@ -3124,14 +3278,12 @@ impl Game {
                         &mut self.loom_state,
                         self.inventory_container.as_mut().unwrap(),
                         &self.item_registry,
+                     self.item_icons.as_ref(),
+                    self.gui_tex.as_ref(),
                     );
                     if matches!(action, crate::inventory_ui::InventoryAction::Close) {
                         if let Some(container) = self.inventory_container.as_mut() {
-                            let mut inv = self.cached_snapshot.inventory.clone();
-                            container.to_inventory(&mut inv);
-                            if let Some(ref server) = self.server {
-                                server.send(crate::server::ServerCommand::SetInventory(inv));
-                            }
+                            write_back_inventory(container, &self.cached_snapshot.inventory, self.server.as_deref());
                             container.from_inventory(&self.cached_snapshot.inventory);
                         }
                         screen = AppScreen::Playing;
@@ -3148,14 +3300,12 @@ impl Game {
                         self.inventory_container.as_mut().unwrap(),
                         xp_level,
                         &self.item_registry,
+                     self.item_icons.as_ref(),
+                    self.gui_tex.as_ref(),
                     );
                     if matches!(action, crate::inventory_ui::InventoryAction::Close) {
                         if let Some(container) = self.inventory_container.as_mut() {
-                            let mut inv = self.cached_snapshot.inventory.clone();
-                            container.to_inventory(&mut inv);
-                            if let Some(ref server) = self.server {
-                                server.send(crate::server::ServerCommand::SetInventory(inv));
-                            }
+                            write_back_inventory(container, &self.cached_snapshot.inventory, self.server.as_deref());
                             container.from_inventory(&self.cached_snapshot.inventory);
                         }
                         screen = AppScreen::Playing;
@@ -3168,14 +3318,12 @@ impl Game {
                         &mut self.brewing_state,
                         self.inventory_container.as_mut().unwrap(),
                         &self.item_registry,
+                     self.item_icons.as_ref(),
+                    self.gui_tex.as_ref(),
                     );
                     if matches!(action, crate::inventory_ui::InventoryAction::Close) {
                         if let Some(container) = self.inventory_container.as_mut() {
-                            let mut inv = self.cached_snapshot.inventory.clone();
-                            container.to_inventory(&mut inv);
-                            if let Some(ref server) = self.server {
-                                server.send(crate::server::ServerCommand::SetInventory(inv));
-                            }
+                            write_back_inventory(container, &self.cached_snapshot.inventory, self.server.as_deref());
                             container.from_inventory(&self.cached_snapshot.inventory);
                         }
                         screen = AppScreen::Playing;
@@ -3188,14 +3336,12 @@ impl Game {
                         &mut self.beacon_state,
                         self.inventory_container.as_mut().unwrap(),
                         &self.item_registry,
+                     self.item_icons.as_ref(),
+                    self.gui_tex.as_ref(),
                     );
                     if matches!(action, crate::inventory_ui::InventoryAction::Close) {
                         if let Some(container) = self.inventory_container.as_mut() {
-                            let mut inv = self.cached_snapshot.inventory.clone();
-                            container.to_inventory(&mut inv);
-                            if let Some(ref server) = self.server {
-                                server.send(crate::server::ServerCommand::SetInventory(inv));
-                            }
+                            write_back_inventory(container, &self.cached_snapshot.inventory, self.server.as_deref());
                             container.from_inventory(&self.cached_snapshot.inventory);
                         }
                         screen = AppScreen::Playing;
@@ -3219,14 +3365,12 @@ impl Game {
                         ctx,
                         self.horse_ui_state.as_mut().unwrap(),
                         &self.item_registry,
+                     self.item_icons.as_ref(),
+                    self.gui_tex.as_ref(),
                     );
                     if matches!(action, crate::inventory_ui::InventoryAction::Close) {
                         if let Some(container) = self.inventory_container.as_mut() {
-                            let mut inv = self.cached_snapshot.inventory.clone();
-                            container.to_inventory(&mut inv);
-                            if let Some(ref server) = self.server {
-                                server.send(crate::server::ServerCommand::SetInventory(inv));
-                            }
+                            write_back_inventory(container, &self.cached_snapshot.inventory, self.server.as_deref());
                             container.from_inventory(&self.cached_snapshot.inventory);
                         }
                         self.horse_ui_state = None;
@@ -3242,14 +3386,13 @@ impl Game {
                             container,
                             self.cached_snapshot.inventory.selected_slot(),
                             &self.item_registry,
+                            self.item_icons.as_ref(),
+                            &self.creative_tabs,
+                            self.gui_tex.as_ref(),
                         );
                         if let Some(ns) = crate::ui::route_creative_screen(action) {
                         if let Some(container) = self.inventory_container.as_mut() {
-                            let mut inv = self.cached_snapshot.inventory.clone();
-                            container.to_inventory(&mut inv);
-                            if let Some(ref server) = self.server {
-                                server.send(crate::server::ServerCommand::SetInventory(inv));
-                            }
+                            write_back_inventory(container, &self.cached_snapshot.inventory, self.server.as_deref());
                             container.from_inventory(&self.cached_snapshot.inventory);
                         }
                             screen = ns;
@@ -3265,14 +3408,12 @@ impl Game {
                             container,
                             &self.item_registry,
                             &self.enchant_registry,
+                            self.item_icons.as_ref(),
+                        self.gui_tex.as_ref(),
                         );
                         if let Some(ns) = crate::ui::route_anvil_screen(action) {
                         if let Some(container) = self.inventory_container.as_mut() {
-                            let mut inv = self.cached_snapshot.inventory.clone();
-                            container.to_inventory(&mut inv);
-                            if let Some(ref server) = self.server {
-                                server.send(crate::server::ServerCommand::SetInventory(inv));
-                            }
+                            write_back_inventory(container, &self.cached_snapshot.inventory, self.server.as_deref());
                             container.from_inventory(&self.cached_snapshot.inventory);
                         }
                             screen = ns;
@@ -3288,14 +3429,12 @@ impl Game {
                             container,
                             &self.item_registry,
                             &self.cached_snapshot.maps,
+                            self.item_icons.as_ref(),
+                        self.gui_tex.as_ref(),
                         );
                         if let Some(ns) = crate::ui::route_cartography_screen(action) {
                         if let Some(container) = self.inventory_container.as_mut() {
-                            let mut inv = self.cached_snapshot.inventory.clone();
-                            container.to_inventory(&mut inv);
-                            if let Some(ref server) = self.server {
-                                server.send(crate::server::ServerCommand::SetInventory(inv));
-                            }
+                            write_back_inventory(container, &self.cached_snapshot.inventory, self.server.as_deref());
                             container.from_inventory(&self.cached_snapshot.inventory);
                         }
                             screen = ns;
@@ -3310,14 +3449,12 @@ impl Game {
                             &mut self.smithing_state,
                             container,
                             &self.item_registry,
+                         self.item_icons.as_ref(),
+                        self.gui_tex.as_ref(),
                         );
                         if let Some(ns) = crate::ui::route_smithing_screen(action) {
                         if let Some(container) = self.inventory_container.as_mut() {
-                            let mut inv = self.cached_snapshot.inventory.clone();
-                            container.to_inventory(&mut inv);
-                            if let Some(ref server) = self.server {
-                                server.send(crate::server::ServerCommand::SetInventory(inv));
-                            }
+                            write_back_inventory(container, &self.cached_snapshot.inventory, self.server.as_deref());
                             container.from_inventory(&self.cached_snapshot.inventory);
                         }
                             screen = ns;
@@ -3333,14 +3470,12 @@ impl Game {
                             container,
                             &self.item_registry,
                             &self.recipe_manager,
+                            self.item_icons.as_ref(),
+                        self.gui_tex.as_ref(),
                         );
                         if let Some(ns) = crate::ui::route_crafter_screen(action) {
                         if let Some(container) = self.inventory_container.as_mut() {
-                            let mut inv = self.cached_snapshot.inventory.clone();
-                            container.to_inventory(&mut inv);
-                            if let Some(ref server) = self.server {
-                                server.send(crate::server::ServerCommand::SetInventory(inv));
-                            }
+                            write_back_inventory(container, &self.cached_snapshot.inventory, self.server.as_deref());
                             container.from_inventory(&self.cached_snapshot.inventory);
                         }
                             screen = ns;
@@ -3999,6 +4134,26 @@ impl Game {
         let paint_jobs = self
             .egui_ctx
             .tessellate(full_output.shapes, full_output.pixels_per_point);
+
+        // One-shot diagnostic (METAVOX_DEBUG_UI=1): report egui's output ppp
+        // vs the renderer's ppp and the number of tessellated paint jobs,
+        // plus the first clip rect. Mismatch here = UI drawn off-screen or
+        // scaled out of view (the "the panel is invisible" symptom).
+        if std::env::var("METAVOX_DEBUG_UI").is_ok() {
+            let desc_ppp = egui_winit::pixels_per_point(&self.egui_ctx, &self.window);
+            let texids: Vec<_> = full_output.textures_delta.set.iter().map(|(id, _)| *id).collect();
+            let icon_handle = self.item_icons.as_ref().and_then(|i| i.texture_id());
+            eprintln!(
+                "[UI] render: out_ppp={:.3} desc_ppp={:.3} jobs={} screen_rect={:?} first_clip={:?} tex_set={:?} item_icon_handle={:?}",
+                full_output.pixels_per_point,
+                desc_ppp,
+                paint_jobs.len(),
+                self.egui_ctx.screen_rect(),
+                paint_jobs.first().map(|j| j.clip_rect),
+                texids,
+                icon_handle,
+            );
+        }
 
         if self.screen == AppScreen::Playing {
             self.highlight_pos = self.compute_highlight();
@@ -7165,13 +7320,32 @@ impl Game {
                     self.apply_fullscreen();
                 }
 
-                // E: Open inventory (MC's keyInventory).
+                // E: Open inventory (MC's keyInventory). In creative mode this opens
+                // the creative inventory (MC `Minecraft.handleKeybinds` →
+                // creative menu), everywhere else the survival inventory.
                 if self.options.key_bindings.matches(GameKey::INVENTORY, key) {
-                    let mut container = crate::container::PlayerContainer::new();
-                    container.from_inventory(&self.cached_snapshot.inventory);
-                    self.inventory_container = Some(container);
-                    self.screen = AppScreen::Inventory;
+                    if self.game_mode == GameMode::Creative {
+                        let mut container = crate::container::PlayerContainer::new();
+                        container.from_inventory(&self.cached_snapshot.inventory);
+                        self.inventory_container = Some(container);
+                        self.creative_state.tab = 0;
+                        self.creative_state.search.clear();
+                        self.creative_state.scroll = 0.0;
+                        self.screen = AppScreen::CreativeInventory;
+                    } else {
+                        let mut container = crate::container::PlayerContainer::new();
+                        container.from_inventory(&self.cached_snapshot.inventory);
+                        self.inventory_container = Some(container);
+                        self.screen = AppScreen::Inventory;
+                    }
                     self.set_cursor_captured(false);
+                }
+
+                // MC `key.hotbar.1..9`: select the matching hotbar slot.
+                if let Some(k) = hotbar_digit_key(key) {
+                    if let Some(ref server) = self.server {
+                        server.send(crate::server::ServerCommand::SelectSlot(k));
+                    }
                 }
 
                 // L: Open advancements screen (MC key.advancements).
@@ -7241,15 +7415,34 @@ impl Game {
             AppScreen::Inventory => {
                 // Inventory key or Escape closes the inventory
                 if self.options.key_bindings.matches(GameKey::INVENTORY, key) || key == KeyCode::Escape {
-                    if let Some(container) = self.inventory_container.take() {
-                        let mut inv = self.cached_snapshot.inventory.clone();
-                        container.to_inventory(&mut inv);
-                        if let Some(ref server) = self.server {
-                            server.send(crate::server::ServerCommand::SetInventory(inv));
-                        }
+                    if let Some(mut container_owned) = self.inventory_container.take() {
+                        write_back_inventory(
+                            &mut container_owned,
+                            &self.cached_snapshot.inventory,
+                            self.server.as_deref(),
+                        );
                     }
                     self.screen = AppScreen::Playing;
                     self.set_cursor_captured(true);
+                }
+                // MC: digits 1-9 swap/pick the matching hotbar slot; Q drops
+                // the carried stack back into the inventory.
+                if let Some(k) = hotbar_digit_key(key) {
+                    self.screen_hotbar_key(k);
+                }
+                if self.options.key_bindings.matches(GameKey::DROP, key) {
+                    self.screen_drop_key();
+                }
+            }
+            AppScreen::CreativeInventory => {
+                // MC creative screen: digit 1-9 places the carried stack into
+                // the matching hotbar slot (or picks it up when empty); Q
+                // drops the carried stack.
+                if let Some(k) = hotbar_digit_key(key) {
+                    self.screen_hotbar_key(k);
+                }
+                if self.options.key_bindings.matches(GameKey::DROP, key) {
+                    self.screen_drop_key();
                 }
             }
             AppScreen::CraftingTable => {
@@ -7809,9 +8002,84 @@ impl Game {
         }
     }
 
+    /// MC GuiScale application. egui's `pixels_per_point` already accounts for
+    /// the OS display scale, so the GUI Scale option is an additional
+    /// multiplier on top (the old, comfortable behavior): 0 = auto (2×),
+    /// 1-4 the user-chosen factor. Reapplied only when the value changes so
+    /// display-scale jitter can never flicker the UI size.
+    /// GUI scale, the simple way: egui's `zoom_factor` is the single knob
+    /// that controls the on-screen UI size (it multiplies every widget/font
+    /// and the effective pixels-per-point). Bind it straight to the GUI
+    /// Scale option — 0 = auto (2×), n = the chosen factor — and re-apply
+    /// only when the value changes. No MC `calculateScale` port, no native
+    /// DPI math: reading the DPI would only reintroduce the feedback loop
+    /// where writing the zoom changed the next read and the UI oscillated
+    /// between two sizes.
+    fn update_gui_zoom(&mut self) {
+    let zoom = match self.options.gui_scale {
+        0 => 2.0f32,
+        n => (n as f32).clamp(1.0, 8.0),
+    };
+    if (self.gui_zoom - zoom).abs() < 1e-3 {
+        return; // unchanged — keep the current, stable zoom
+    }
+    tracing::info!("GUI scale: {} -> zoom {}x", self.options.gui_scale, zoom);
+    self.gui_zoom = zoom;
+    self.egui_ctx.options_mut(|o| o.zoom_factor = zoom);
+}
+
+    /// Digit 1-9 inside a container screen: place the carried stack into the
+    /// matching hotbar slot, or pick the hotbar slot up when the cursor is
+    /// empty (MC `AbstractContainerScreen.keyPressed` number-key SWAP /
+    /// `CreativeModeInventoryScreen` hotbar interaction).
+    fn screen_hotbar_key(&mut self, k: usize) {
+        if let Some(container) = self.inventory_container.as_mut() {
+            let idx = crate::container::PlayerContainer::HOTBAR_START + k.min(8);
+            let _ = container.container.clicked(idx as i32, 0, crate::container::ClickType::Pickup);
+        }
+    }
+
+    /// Q inside a container screen (MC `key.drop` THROW): with no hovered
+    /// slot tracking, drop the cursor stack back into the inventory (the
+    /// engine has no per-screen item-entity spawn; items land in the
+    /// inventory instead of the world).
+    fn screen_drop_key(&mut self) {
+        if let Some(container) = self.inventory_container.as_mut() {
+            if container.container.carried.is_empty() {
+                return;
+            }
+            let carried = std::mem::take(&mut container.container.carried);
+            let mut inv = self.cached_snapshot.inventory.clone();
+            let leftover = inv.add_item(carried);
+            if !leftover.is_empty() {
+                container.container.carried = leftover;
+            }
+            if let Some(ref server) = self.server {
+                server.send(crate::server::ServerCommand::SetInventory(inv));
+            }
+        }
+    }
+
     fn handle_device_event(&mut self, event: &DeviceEvent) {
         if let DeviceEvent::MouseMotion { delta } = event {
             self.handle_mouse_motion(delta.0, delta.1);
+        }
+        // MC `MouseHandler.onScroll` → creative/search hotbar scrolling: the
+        // wheel cycles the selected hotbar slot while playing.
+        if let DeviceEvent::MouseWheel { delta, .. } = event {
+            if self.screen == AppScreen::Playing && self.cursor_captured {
+                let dy = match delta {
+                    winit::event::MouseScrollDelta::LineDelta(_, y) => *y as i32,
+                    winit::event::MouseScrollDelta::PixelDelta(p) => (p.y / 64.0) as i32,
+                };
+                if dy != 0 {
+                    let cur = self.cached_snapshot.inventory.selected_slot() as i32;
+                    let next = (cur + dy).rem_euclid(9) as usize;
+                    if let Some(ref server) = self.server {
+                        server.send(crate::server::ServerCommand::SelectSlot(next));
+                    }
+                }
+            }
         }
     }
 }
@@ -7830,6 +8098,23 @@ fn face_offset(face: FaceDirection) -> [i32; 3] {
         FaceDirection::West => [-1, 0, 0],
         FaceDirection::East => [1, 0, 0],
     }
+}
+
+/// MC `key.hotbar.1..9` → hotbar slot index (0-8).
+fn hotbar_digit_key(key: winit::keyboard::KeyCode) -> Option<usize> {
+    use winit::keyboard::KeyCode;
+    Some(match key {
+        KeyCode::Digit1 => 0,
+        KeyCode::Digit2 => 1,
+        KeyCode::Digit3 => 2,
+        KeyCode::Digit4 => 3,
+        KeyCode::Digit5 => 4,
+        KeyCode::Digit6 => 5,
+        KeyCode::Digit7 => 6,
+        KeyCode::Digit8 => 7,
+        KeyCode::Digit9 => 8,
+        _ => return None,
+    })
 }
 
 /// MC `Direction` ordinal (DOWN=0 … EAST=5) for the UseItemOn packet.

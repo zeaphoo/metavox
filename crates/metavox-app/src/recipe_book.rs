@@ -13,13 +13,37 @@ use metavox_core::tags::TagRegistry;
 
 pub struct RecipeBook {
     unlocked: HashSet<String>,
+    /// Recipe book UI tab (0 = All, then category tabs).
+    tab: usize,
+    /// Recipe book search text.
+    search: String,
 }
 
 impl RecipeBook {
     pub fn new() -> Self {
         Self {
             unlocked: HashSet::new(),
+            tab: 0,
+            search: String::new(),
         }
+    }
+
+    /// Selected recipe book category tab.
+    pub fn tab(&self) -> usize {
+        self.tab
+    }
+
+    pub fn set_tab(&mut self, tab: usize) {
+        self.tab = tab;
+    }
+
+    /// Recipe book search text.
+    pub fn search_text(&self) -> &str {
+        &self.search
+    }
+
+    pub fn search_text_mut(&mut self) -> &mut String {
+        &mut self.search
     }
 
     /// Used by the future RecipeBookScreen (GAP 5.1).

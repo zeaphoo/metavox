@@ -84,6 +84,12 @@ pub enum ComponentType {
     Glider,
     LodestoneTracker,
     DamageResistant,
+
+    // Creative-tab variants (1.21.11 creative inventory entries)
+    Instrument,
+    PaintingVariant,
+    LightLevel,
+    SuspiciousStewEffects,
 }
 
 // ---------------------------------------------------------------------------
@@ -487,6 +493,19 @@ pub enum ComponentValue {
     Recipable,
     FireResistant,
     UseRemainder(crate::item::ItemStack),
+    Instrument(String),
+    PaintingVariant(String),
+    LightLevel(i32),
+    SuspiciousStewEffects(Vec<SuspiciousStewEffect>),
+}
+
+/// One effect entry of a suspicious stew (MC `SuspiciousStewEffects.Entry`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SuspiciousStewEffect {
+    /// Mob effect id (e.g. `minecraft:saturation`).
+    pub effect: String,
+    /// Duration in ticks.
+    pub duration: i32,
 }
 
 // ---------------------------------------------------------------------------

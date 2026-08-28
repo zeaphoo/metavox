@@ -115,6 +115,9 @@ pub struct Container {
     drag_mode: u8,
     /// Whether a drag is in progress.
     dragging: bool,
+    /// First slot of the player hotbar within this container (MC SWAP
+    /// target range); `None` for containers without a hotbar.
+    pub hotbar_start: Option<usize>,
 }
 
 impl Container {
@@ -125,12 +128,30 @@ impl Container {
             drag_slots: Vec::new(),
             drag_mode: 0,
             dragging: false,
+            hotbar_start: None,
         }
     }
 
     /// Number of slots.
     pub fn slot_count(&self) -> usize {
         self.slots.len()
+    }
+
+    /// Whether a QUICK_CRAFT drag is in progress (MC drag state).
+    pub fn is_dragging(&self) -> bool {
+        self.dragging
+    }
+
+    /// Current QUICK_CRAFT distribution mode (0 = split evenly,
+    /// 1 = one per slot) — MC `AbstractContainerMenu` drag modes.
+    pub fn drag_mode(&self) -> u8 {
+        self.drag_mode
+    }
+
+    /// MC `QUICK_CRAFT` button encoding: `mode*4 + stage`
+    /// (0 begin, 1 add slot, 2 end — see `click_quick_craft`).
+    pub fn quick_craft_button(mode: u8, stage: u8) -> i32 {
+        (mode as i32) * 4 + stage as i32
     }
 
     /// Get slot item.
@@ -312,17 +333,29 @@ impl Container {
         item.count - remaining
     }
 
-    /// SWAP: number key moves item to/from hotbar slot.
+    /// SWAP: number key / offhand key swaps the clicked slot's stack with
+    /// hotbar slot `button` (0-8), or the offhand when `button == 40`
+    /// (MC `AbstractContainerMenu.doClick` SWAP — `getSlot(button)` binds to
+    /// the player inventory's matching slot). Here the swap happens between
+    /// the clicked slot and the hotbar region (`button` is the hotbar index).
     fn click_swap(&mut self, slot_id: i32, button: i32) {
         if slot_id < 0 || slot_id as usize >= self.slots.len() {
             return;
         }
-        // button is the hotbar slot (0-8) or 40 for offhand
-        // For player inventory containers, hotbar slots are typically 36-44
-        // This is container-specific; default implementation swaps with carried
+        let Some(hotbar) = self.hotbar_start else {
+            return;
+        };
+        if button < 0 || button >= 9 {
+            return;
+        }
         let idx = slot_id as usize;
-        let _ = button;
-        let _ = idx;
+        let target = hotbar + button as usize;
+        if target >= self.slots.len() {
+            return;
+        }
+        let old = self.slots[target].item.clone();
+        self.slots[target].item = self.slots[idx].item.clone();
+        self.slots[idx].item = old;
     }
 
     /// CLONE: middle-click in creative gives a full stack of the item.
@@ -539,9 +572,9 @@ impl PlayerContainer {
         // Offhand (slot 45)
         slots.push(Slot::new());
 
-        PlayerContainer {
-            container: Container::new(slots),
-        }
+        let mut container = Container::new(slots);
+        container.hotbar_start = Some(Self::HOTBAR_START);
+        PlayerContainer { container }
     }
 
     /// Load from PlayerInventory into container slots.
@@ -618,8 +651,10 @@ impl ChestContainer {
             slots.push(Slot::new());
         }
 
+        let mut container = Container::new(slots);
+        container.hotbar_start = Some(chest_size + 27);
         ChestContainer {
-            container: Container::new(slots),
+            container,
             rows,
         }
     }
@@ -761,5 +796,53 @@ mod tests {
         // Should not place into output slot
         assert_eq!(c.carried.count, 32);
         assert!(c.slots[0].is_empty());
+    }
+
+    #[test]
+    fn test_click_swap_exchanges_with_hotbar() {
+        // PlayerContainer layout: hotbar starts at slot 36.
+        let mut c = PlayerContainer::new();
+        c.container.slots[0].item = stone(32);
+        c.container.slots[36].item = dirt(5);
+
+        // Number key 1 → swap main slot 0 with hotbar slot 36.
+        c.container.clicked(0, 0, ClickType::Swap);
+        assert_eq!(c.container.slots[0].item.item, ItemId::new("minecraft:dirt"));
+        assert_eq!(c.container.slots[0].item.count, 5);
+        assert_eq!(c.container.slots[36].item.item, ItemId::new("minecraft:stone"));
+        assert_eq!(c.container.slots[36].item.count, 32);
+    }
+
+    #[test]
+    fn test_quick_craft_drag_distributes_evenly() {
+        let mut c = Container::new(vec![Slot::new(), Slot::new(), Slot::new()]);
+        c.carried = stone(12);
+
+        // Begin left-drag (mode 0), add slots 1+2, end.
+        c.clicked(0, Container::quick_craft_button(0, 0), ClickType::QuickCraft);
+        c.clicked(1, Container::quick_craft_button(0, 1), ClickType::QuickCraft);
+        c.clicked(2, Container::quick_craft_button(0, 1), ClickType::QuickCraft);
+        c.clicked(2, Container::quick_craft_button(0, 2), ClickType::QuickCraft);
+
+        assert_eq!(c.slots[1].item.count, 6);
+        assert_eq!(c.slots[2].item.count, 6);
+        assert!(c.carried.is_empty());
+        assert!(!c.is_dragging());
+    }
+
+    #[test]
+    fn test_quick_craft_right_drag_one_per_slot() {
+        let mut c = Container::new(vec![Slot::new(), Slot::new(), Slot::new()]);
+        c.carried = stone(12);
+
+        c.clicked(0, Container::quick_craft_button(1, 0), ClickType::QuickCraft);
+        c.clicked(1, Container::quick_craft_button(1, 1), ClickType::QuickCraft);
+        c.clicked(2, Container::quick_craft_button(1, 1), ClickType::QuickCraft);
+        c.clicked(2, Container::quick_craft_button(1, 2), ClickType::QuickCraft);
+
+        // Right drag: one item per targeted slot.
+        assert_eq!(c.slots[1].item.count, 1);
+        assert_eq!(c.slots[2].item.count, 1);
+        assert_eq!(c.carried.count, 10);
     }
 }
