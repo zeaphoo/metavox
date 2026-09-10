@@ -27,6 +27,7 @@ use crate::world::GameMode;
 pub mod maps;
 mod mob_ai;
 mod movement;
+pub mod menu;
 mod poi;
 mod portal;
 pub(crate) mod raid;
@@ -108,6 +109,25 @@ pub enum ServerCommand {
     SelectSlot(usize),
     /// Write back inventory contents after the client's inventory UI closes.
     SetInventory(metavox_entity::PlayerInventory),
+    /// Open a server-authoritative container menu (MC `player.openMenu`).
+    /// `kind` is `"inventory"` or a block-container kind; `pos` is the block
+    /// position for block menus.
+    OpenMenu { kind: String, pos: Option<[i32; 3]> },
+    /// MC `ServerboundContainerClickPacket` — a click in the open menu. The
+    /// server applies it authoritatively (`AbstractContainerMenu.doClick`) and
+    /// bumps the menu `stateId`; a stale `stateId` drops the click.
+    ContainerClick {
+        menu_id: u8,
+        state_id: i32,
+        slot: i16,
+        button: i8,
+        click_type: u8,
+    },
+    /// MC `ServerboundContainerClosePacket`.
+    ContainerClose { menu_id: u8 },
+    /// Recipe-book fill (MC `ServerboundPlaceRecipePacket`): move the
+    /// ingredients for the given 2×2 grid out of the player inventory.
+    PlaceRecipe { grid: Vec<Option<metavox_core::item::ItemStack>> },
     /// Change game mode.
     SetGameMode(GameMode),
     /// Respawn the player after death (returns to spawn, resets health/food).
@@ -425,6 +445,13 @@ pub struct ClientSnapshot {
     pub use_item_remaining: i32,
     /// MC `getUseItemDuration` (total at session start).
     pub use_item_total: i32,
+    /// Item cooldowns for the overlay (MC `ItemCooldowns`): cooldown group →
+    /// (remaining ticks, total ticks). The client resolves each stack's group
+    /// from its `UseCooldown` component.
+    pub player_cooldowns: Vec<(String, i32, i32)>,
+    /// MC `Player.getAttackStrengthScale(partialTick)` (0..1) for the attack
+    /// indicator.
+    pub attack_strength: f32,
     /// MC `LivingEntity.isSleeping` on the player — the client camera lies
     /// down on the bed while set.
     pub player_sleeping: bool,
@@ -552,6 +579,10 @@ pub struct ClientSnapshot {
     /// edits a local copy and writes it back with
     /// [`ServerCommand::SetBlockContainer`] on screen close.
     pub container_inventories: std::collections::HashMap<[i32; 3], Vec<metavox_core::item::ItemStack>>,
+    /// The open server-authoritative menu (MC `AbstractContainerMenu` sync):
+    /// slot contents + cursor stack + `stateId`. The client mirrors it and
+    /// sends clicks; `None` when no menu is open.
+    pub container_menu: Option<ContainerMenuSnapshot>,
     /// Merchant offers for the MerchantScreen (MC `MerchantOffers` sync):
     /// (item-in, count, item-out, count, max-uses, xp). Empty when no
     /// merchant data is available.
@@ -560,6 +591,22 @@ pub struct ClientSnapshot {
     /// `HorseInventoryMenu`): (17 slots — saddle, chest/armor, 15 inventory
     /// —, has_chest). None when no horse screen data is pending.
     pub horse_inventory: Option<(Vec<metavox_core::item::ItemStack>, bool)>,
+}
+
+/// Wire/snapshot form of the open container menu (MC
+/// `ClientboundContainerSetContentPacket` + `ClientboundSetCursorItemPacket`).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ContainerMenuSnapshot {
+    /// MC `containerId` (0 = player inventory).
+    pub id: u8,
+    /// Menu kind name: `"inventory"`, `"chest"`, `"hopper"`, ...
+    pub kind: String,
+    /// Backing block position for block menus.
+    pub pos: Option<[i32; 3]>,
+    /// MC `stateId`.
+    pub state_id: i32,
+    pub slots: Vec<metavox_core::item::ItemStack>,
+    pub carried: metavox_core::item::ItemStack,
 }
 
 /// MC `LecternScreen` data: block position + the book stack + current page.
@@ -599,6 +646,8 @@ impl Default for ClientSnapshot {
             use_item: None,
             use_item_remaining: 0,
             use_item_total: 0,
+            player_cooldowns: Vec::new(),
+            attack_strength: 1.0,
             player_sleeping: false,
             player_sleeping_yaw: 0.0,
             entity_count: 0,
@@ -649,6 +698,7 @@ impl Default for ClientSnapshot {
             lecterns: Vec::new(),
             container_inventories: std::collections::HashMap::new(),
             merchant_offers: Vec::new(),
+            container_menu: None,
             horse_inventory: None,
             particle_events: Vec::new(),
             playsounds: Vec::new(),
@@ -757,6 +807,8 @@ impl ServerBackend for IntegratedServer {
             use_item: guard.use_item.clone(),
             use_item_remaining: guard.use_item_remaining,
             use_item_total: guard.use_item_total,
+            player_cooldowns: guard.player_cooldowns.clone(),
+            attack_strength: guard.attack_strength,
             player_sleeping: guard.player_sleeping,
             player_sleeping_yaw: guard.player_sleeping_yaw,
             feedback,
@@ -796,6 +848,7 @@ impl ServerBackend for IntegratedServer {
             structure_edit: guard.structure_edit.clone(),
             jigsaw_edit: guard.jigsaw_edit.clone(),
             container_inventories: guard.container_inventories.clone(),
+            container_menu: guard.container_menu.clone(),
             merchant_offers: guard.merchant_offers.clone(),
             horse_inventory: guard.horse_inventory.clone(),
             particle_events: std::mem::take(&mut guard.particle_events),
@@ -1188,6 +1241,13 @@ pub struct SimState {
     net_clients: std::collections::HashMap<usize, RemoteClient>,
     /// Player melee cooldown counter (MC `Player.attackStrengthTicker`), +1/tick.
     attack_strength_ticker: i32,
+    /// MC `ItemCooldowns` — cooldown group → (end tick, total ticks).
+    item_cooldowns: std::collections::HashMap<String, (i32, i32)>,
+    /// MC `ItemCooldowns.tickCount`.
+    cooldown_tick: i32,
+    /// The main-hand item seen last tick (MC `Player.lastItemInMainHand`) — a
+    /// change to a different item resets the attack-strength ticker.
+    last_main_hand_item: Option<metavox_core::item::ItemId>,
     /// Block positions changed server-side this tick (explosions) needing client remesh.
     pending_remesh: Vec<[i32; 3]>,
     /// Entity sound events accumulated this tick, drained into the snapshot.
@@ -1413,6 +1473,17 @@ pub struct SimState {
     /// inventory). Used by `S2C::ContainerContent` and reversed by
     /// `C2S::ContainerClick`.
     pub net_container_ids: std::collections::HashMap<[i32; 3], u8>,
+    /// MC `AbstractContainerMenu.stateId` per LAN container menu — bumped on
+    /// every content sync so a click with a stale id triggers a full resend
+    /// (`ServerGamePacketListenerImpl.handleContainerClick`).
+    pub net_container_state: std::collections::HashMap<u8, i32>,
+    /// Containers whose next broadcast must resend full content regardless of
+    /// the diff cache, because a click arrived with a stale state id.
+    pub net_container_resync: std::collections::HashSet<u8>,
+    /// The open server-authoritative container menu (MC
+    /// `AbstractContainerMenu`): slot contents + cursor stack + `stateId`.
+    /// `None` when no menu is open.
+    pub active_menu: Option<menu::ServerMenu>,
     /// Villager trade selected by the remote client (`C2S::SelectTrade`, MC
     /// `ServerboundSelectTradePacket`) — consumed by the merchant sync.
     pub selected_trade: Option<i32>,
@@ -1791,6 +1862,9 @@ fn server_loop(
         net_block_changes: Vec::new(),
         net_clients: std::collections::HashMap::new(),
         attack_strength_ticker: 0,
+        item_cooldowns: std::collections::HashMap::new(),
+        cooldown_tick: 0,
+        last_main_hand_item: None,
         pending_remesh: Vec::new(),
         pending_entity_sounds: Vec::new(),
         pending_sounds: Vec::new(),
@@ -1887,6 +1961,9 @@ fn server_loop(
         horse_inventories: std::collections::HashMap::new(),
         merchant_offers: Vec::new(),
         net_container_ids: std::collections::HashMap::new(),
+        net_container_state: std::collections::HashMap::new(),
+        net_container_resync: std::collections::HashSet::new(),
+        active_menu: None,
         selected_trade: None,
         beacon_primary: None,
         beacon_secondary: None,
@@ -2199,6 +2276,24 @@ fn server_loop(
                     // client's hopper/dispenser/dropper screen closed.
                     sim.block_inventories.insert(pos, slots);
                 }
+                ServerCommand::OpenMenu { kind, pos } => {
+                    sim.open_menu(&kind, pos);
+                }
+                ServerCommand::ContainerClick {
+                    menu_id,
+                    state_id,
+                    slot,
+                    button,
+                    click_type,
+                } => {
+                    sim.apply_menu_click(menu_id, state_id, slot, button, click_type);
+                }
+                ServerCommand::ContainerClose { menu_id } => {
+                    sim.close_menu(menu_id);
+                }
+                ServerCommand::PlaceRecipe { grid } => {
+                    sim.place_recipe(grid);
+                }
                 ServerCommand::SetHorseInventory { slots } => {
                     // MC `HorseInventoryMenu` close — the client sent the
                     // managed horse's slot contents back.
@@ -2263,6 +2358,23 @@ fn server_loop(
             // 2. Time
             sim.game_time += 1;
             sim.attack_strength_ticker += 1;
+            // MC `Player.tick` (Player.java:264-271): a change to a different
+            // main-hand item resets the attack-strength ticker.
+            let main_hand = sim
+                .player_entity
+                .and_then(|p| {
+                    sim.entity_world
+                        .world
+                        .get::<metavox_entity::PlayerInventory>(p)
+                })
+                .map(|inv| inv.selected_item().item.clone());
+            if main_hand != sim.last_main_hand_item {
+                sim.attack_strength_ticker = 0;
+                sim.last_main_hand_item = main_hand;
+            }
+            // MC `ItemCooldowns.tick`.
+            sim.cooldown_tick += 1;
+            sim.item_cooldowns.retain(|_, (end, _)| *end > sim.cooldown_tick);
             // MC `WorldBorder.tick` — the border lerp advances every tick.
             sim.world_border.tick();
             // MC `ServerLevel.tick` — the night-skip check runs before
@@ -2594,6 +2706,24 @@ fn server_loop(
             snap.use_item = sim.using_item.clone();
             snap.use_item_remaining = sim.use_item_remaining;
             snap.use_item_total = sim.use_item_total;
+            // MC `ItemCooldowns` + `Player.getAttackStrengthScale` for the HUD.
+            snap.player_cooldowns = sim
+                .item_cooldowns
+                .iter()
+                .map(|(group, (end, total))| {
+                    (group.clone(), (end - sim.cooldown_tick).max(0), *total)
+                })
+                .collect();
+            snap.attack_strength = {
+                let attack_speed = sim
+                    .player_entity
+                    .and_then(|p| sim.entity_world.world.get::<metavox_entity::PlayerInventory>(p))
+                    .and_then(|inv| sim.item_registry.get(&inv.selected_item().item))
+                    .map(|props| props.attack_speed)
+                    .unwrap_or(4.0);
+                let delay = (20.0 / attack_speed).max(0.001);
+                (sim.attack_strength_ticker as f32 / delay).clamp(0.0, 1.0)
+            };
             snap.player_sleeping = sim.sleeping_bed.is_some();
             // MC: camera yaw while sleeping = bedOrientation.toYRot() - 180,
             // where the orientation is read from the head half's FACING.
@@ -2752,6 +2882,14 @@ fn server_loop(
             snap.structure_edit = std::mem::take(&mut sim.pending_structure_edit);
             snap.jigsaw_edit = std::mem::take(&mut sim.pending_jigsaw_edit);
             snap.container_inventories = sim.block_inventories.clone();
+            snap.container_menu = sim.active_menu.as_ref().map(|m| ContainerMenuSnapshot {
+                id: m.id,
+                kind: m.kind.name().to_string(),
+                pos: m.pos,
+                state_id: m.state_id,
+                slots: m.container.slots.iter().map(|s| s.item.clone()).collect(),
+                carried: m.container.carried.clone(),
+            });
             snap.merchant_offers = sim.merchant_offers.clone();
             snap.horse_inventory = sim
                 .horse_screen
@@ -21166,22 +21304,28 @@ impl SimState {
                 .entity_world
                 .world
                 .get::<metavox_entity::PlayerInventory>(player)
-                .map(|inv| inv.to_slot_list())
+                .map(|inv| inv.to_stack_list())
                 .unwrap_or_default();
-            for (_slot, item_id, count) in drops {
-                if count <= 0 {
+            for (_slot, stack) in drops {
+                if stack.is_empty() {
                     continue;
                 }
+                // MC `Inventory.dropAll` → `dropItemStack`: spawned as a
+                // `StackEntity` so the full stack (damage + components)
+                // survives the drop and restores exactly on pickup.
+                let bob = self.level_random.next_float() as f64 * std::f64::consts::TAU;
                 self.entity_world.world.spawn((
                     metavox_entity::Position::new(drop_pos.x, drop_pos.y + 0.3, drop_pos.z),
-                    metavox_entity::Velocity::default(),
+                    metavox_entity::Velocity::new(
+                        (self.level_random.next_float() as f64 - 0.5) * 0.1,
+                        0.2,
+                        (self.level_random.next_float() as f64 - 0.5) * 0.1,
+                    ),
                     metavox_entity::EntityType::Item,
-                    metavox_entity::ItemEntity {
-                        block_id: 0,
-                        item: Some(metavox_core::item::ItemId::new(&item_id)),
+                    metavox_entity::StackEntity {
+                        stack,
                         age_ticks: 0.0,
-                        bob_offset: 0.0,
-                        count: count.min(255) as u8,
+                        bob_offset: bob as f32,
                     },
                 ));
             }
@@ -21310,6 +21454,206 @@ impl SimState {
         }
         self.net_container_ids.insert(*pos, id);
         id
+    }
+
+    /// MC `AbstractContainerMenu.incrementStateId` (wrapping at 32767): bump
+    /// and return the container's sync state for the LAN protocol.
+    fn next_container_state(&mut self, id: u8) -> i32 {
+        let state = self.net_container_state.entry(id).or_insert(0);
+        *state = *state + 1 & 32767;
+        *state
+    }
+
+    /// Open a server-authoritative menu (MC `player.openMenu`). The menu's
+    /// slot contents are copied from the authoritative backing store.
+    pub fn open_menu(&mut self, kind: &str, pos: Option<[i32; 3]>) {
+        let Some(player) = self.player_entity else { return };
+        let inv = self
+            .entity_world
+            .world
+            .get::<metavox_entity::PlayerInventory>(player)
+            .cloned()
+            .unwrap_or_default();
+        let menu = if kind == "inventory" {
+            menu::ServerMenu::inventory(&inv)
+        } else if let Some(pos) = pos {
+            let n = crate::container::block_container_slot_count(kind);
+            let entry = self
+                .block_inventories
+                .entry(pos)
+                .or_insert_with(|| vec![metavox_core::item::ItemStack::empty(); n]);
+            let block_slots = entry.clone();
+            let id = self.container_id_for(&pos);
+            menu::ServerMenu::block_container(id, kind, pos, &block_slots, &inv)
+        } else {
+            return;
+        };
+        // MC `player.openMenu` → `open_*` / `interact_with_*` stats.
+        if !kind.is_empty() && kind != "inventory" {
+            self.open_container_stat(kind);
+        }
+        self.active_menu = Some(menu);
+    }
+
+    /// Apply a container click to the open menu (MC
+    /// `ServerGamePacketListenerImpl.handleContainerClick` + `doClick`) and
+    /// flush the result to the authoritative stores.
+    pub fn apply_menu_click(
+        &mut self,
+        menu_id: u8,
+        state_id: i32,
+        slot: i16,
+        button: i8,
+        click_type: u8,
+    ) {
+        let Some(player) = self.player_entity else { return };
+        let Some(menu) = self.active_menu.as_mut() else {
+            return;
+        };
+        // MC: wrong menu id / stale stateId → drop the click (the snapshot
+        // always carries the full menu, so the client resyncs).
+        if menu.id != menu_id || state_id != menu.state_id {
+            return;
+        }
+        if slot >= 0 && !menu.is_valid_slot(slot as i32) {
+            return;
+        }
+        let mut inv = self
+            .entity_world
+            .world
+            .get::<metavox_entity::PlayerInventory>(player)
+            .cloned()
+            .unwrap_or_default();
+
+        if slot < 0 {
+            // MC `-999`: the cursor stack leaves the menu. The engine has no
+            // menu-level drop entity, so it returns to the inventory.
+            let carried = std::mem::take(&mut menu.container.carried);
+            if !carried.is_empty() {
+                inv.add_item(carried);
+            }
+        } else {
+            let ct = crate::container::ClickType::from_u8(click_type);
+            let inventory_menu = matches!(menu.kind, menu::MenuKind::Inventory);
+            let had_result = inventory_menu
+                && !menu.container.slots[crate::container::PlayerContainer::RESULT_SLOT]
+                    .item
+                    .is_empty();
+            menu.container.clicked(slot as i32, button as i32, ct);
+            // MC `InventoryMenu` 2×2 crafting: consume one ingredient per grid
+            // slot when the result is taken (`ResultSlot.onTake`), then
+            // recompute the result (`CraftingMenu.slotsChanged`).
+            if inventory_menu {
+                use crate::container::PlayerContainer as P;
+                if had_result && menu.container.slots[P::RESULT_SLOT].item.is_empty() {
+                    for i in P::CRAFT_START..=P::CRAFT_END {
+                        let s = &mut menu.container.slots[i].item;
+                        if !s.is_empty() {
+                            s.count -= 1;
+                            if s.count <= 0 {
+                                *s = metavox_core::item::ItemStack::empty();
+                            }
+                        }
+                    }
+                }
+                if let Some(rm) = self.recipe_manager.as_ref() {
+                    let grid: Vec<metavox_core::item::ItemStack> = (P::CRAFT_START..=P::CRAFT_END)
+                        .map(|i| menu.container.slots[i].item.clone())
+                        .collect();
+                    menu.container.slots[P::RESULT_SLOT].item = rm
+                        .find_crafting(&grid, 2, 2)
+                        .map(|r| rm.assemble(r, &grid, 2))
+                        .unwrap_or_default();
+                }
+            }
+        }
+        menu.state_id = menu.state_id + 1 & 32767;
+
+        let mut blocks = std::mem::take(&mut self.block_inventories);
+        menu.flush(&mut inv, &mut blocks);
+        self.block_inventories = blocks;
+        self.entity_world.world.insert(player, inv);
+    }
+
+    /// MC `ServerPlaceRecipe.placeRecipe`: move one of each grid ingredient
+    /// out of the player region into the inventory menu's 2×2 grid, then
+    /// recompute the result.
+    pub fn place_recipe(&mut self, grid: Vec<Option<metavox_core::item::ItemStack>>) {
+        let Some(player) = self.player_entity else { return };
+        let Some(menu) = self.active_menu.as_mut() else {
+            return;
+        };
+        if !matches!(menu.kind, menu::MenuKind::Inventory) {
+            return;
+        }
+        use crate::container::PlayerContainer as P;
+        for (i, desired) in grid.iter().enumerate().take(4) {
+            let Some(stack) = desired else { continue };
+            if !menu.container.slots[P::CRAFT_START + i].item.is_empty() {
+                continue;
+            }
+            // Take one matching item from the player region (9..=45).
+            let src = (P::INV_START..=P::OFFHAND_SLOT).find(|&s| {
+                let it = &menu.container.slots[s].item;
+                !it.is_empty() && it.item == stack.item
+            });
+            if let Some(src) = src {
+                menu.container.slots[src].item.count -= 1;
+                if menu.container.slots[src].item.count <= 0 {
+                    menu.container.slots[src].item = metavox_core::item::ItemStack::empty();
+                }
+                let mut placed = stack.clone();
+                placed.count = 1;
+                menu.container.slots[P::CRAFT_START + i].item = placed;
+            }
+        }
+        // Recompute the result (MC `CraftingMenu.slotsChanged`).
+        if let Some(rm) = self.recipe_manager.as_ref() {
+            let grid_items: Vec<metavox_core::item::ItemStack> = (P::CRAFT_START..=P::CRAFT_END)
+                .map(|i| menu.container.slots[i].item.clone())
+                .collect();
+            menu.container.slots[P::RESULT_SLOT].item = rm
+                .find_crafting(&grid_items, 2, 2)
+                .map(|r| rm.assemble(r, &grid_items, 2))
+                .unwrap_or_default();
+        }
+        menu.state_id = menu.state_id + 1 & 32767;
+        let mut inv = self
+            .entity_world
+            .world
+            .get::<metavox_entity::PlayerInventory>(player)
+            .cloned()
+            .unwrap_or_default();
+        let mut blocks = std::mem::take(&mut self.block_inventories);
+        menu.flush(&mut inv, &mut blocks);
+        self.block_inventories = blocks;
+        self.entity_world.world.insert(player, inv);
+    }
+
+    /// Close the open menu (MC `AbstractContainerMenu.removed`): the cursor
+    /// stack returns to the inventory and the menu is flushed.
+    pub fn close_menu(&mut self, menu_id: u8) {
+        let Some(player) = self.player_entity else { return };
+        let Some(mut menu) = self.active_menu.take() else {
+            return;
+        };
+        if menu.id != menu_id {
+            self.active_menu = Some(menu);
+            return;
+        }
+        let mut inv = self
+            .entity_world
+            .world
+            .get::<metavox_entity::PlayerInventory>(player)
+            .cloned()
+            .unwrap_or_default();
+        let mut blocks = std::mem::take(&mut self.block_inventories);
+        menu.flush(&mut inv, &mut blocks);
+        self.block_inventories = blocks;
+        // After the player region is written back, return the cursor stack
+        // (and the inventory menu's craft grid) on top (MC `removed`).
+        menu.close(&mut inv);
+        self.entity_world.world.insert(player, inv);
     }
 
     /// Poll the LAN server: accept/read remote clients, translate their packets
@@ -21510,7 +21854,8 @@ impl SimState {
             let id = self.container_id_for(&pos);
             let slots = self.block_inventories[&pos].clone();
             client.sent_containers.insert(id, slots.clone());
-            server.send_to(conn, &S2C::ContainerContent { container_id: id, slots });
+            let state_id = self.next_container_state(id);
+            server.send_to(conn, &S2C::ContainerContent { container_id: id, state_id, slots });
         }
 
         // Granted advancements + unlocked recipes (MC advancement/recipe
@@ -22062,11 +22407,19 @@ impl SimState {
             // 8. Block-container contents (MC ContainerSetContentPacket),
             // per-client content diff.
             for (id, slots) in &container_sync {
-                if client.sent_containers.get(id) != Some(slots) {
+                if client.sent_containers.get(id) != Some(slots) || self.net_container_resync.remove(id) {
                     client.sent_containers.insert(*id, slots.clone());
+                    // Inline `next_container_state` (borrowing the disjoint
+                    // `net_container_state` field is fine while `net_clients`
+                    // is borrowed by the loop).
+                    let state_id = {
+                        let state = self.net_container_state.entry(*id).or_insert(0);
+                        *state = *state + 1 & 32767;
+                        *state
+                    };
                     server.send_to(
                         conn,
-                        &S2C::ContainerContent { container_id: *id, slots: slots.clone() },
+                        &S2C::ContainerContent { container_id: *id, state_id, slots: slots.clone() },
                     );
                 }
             }
@@ -22274,69 +22627,25 @@ impl SimState {
                 // screen server-side; nothing to do here.
                 _ => {}
             },
-            C2S::ContainerClick { container_id, slot, button, mode, carried } => {
-                // MC AbstractContainerMenu.clicked — the simple PICKUP case
-                // (mode 0). The cursor stack is client-authoritative; the
-                // engine keeps no server-side cursor.
-                if mode != 0 {
-                    return;
-                }
-                if container_id == 0 {
-                    // Player inventory menu (slots 0-35 items, 36-39 armor,
-                    // 40 offhand).
-                    if let Some(player) = self.player_entity {
-                        if let Some(inv) = self
-                            .entity_world
-                            .world
-                            .get_mut::<metavox_entity::PlayerInventory>(player)
-                        {
-                            match slot {
-                                0..=35 => {
-                                    if let Some(cur) = inv.get(slot as usize).cloned() {
-                                        inv.set(
-                                            slot as usize,
-                                            container_click_slot(&cur, button, &carried),
-                                        );
-                                    }
-                                }
-                                36..=39 => {
-                                    if let Some(cur) = inv.get_armor((slot - 36) as usize).cloned() {
-                                        inv.set_armor(
-                                            (slot - 36) as usize,
-                                            container_click_slot(&cur, button, &carried),
-                                        );
-                                    }
-                                }
-                                40 => {
-                                    let cur = inv.get_offhand().clone();
-                                    inv.set_offhand(container_click_slot(&cur, button, &carried));
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                } else {
-                    // Block container: resolve the position by its stable id.
-                    let pos = self
-                        .net_container_ids
-                        .iter()
-                        .find(|(_, id)| **id == container_id)
-                        .map(|(p, _)| *p);
-                    if let Some(pos) = pos {
-                        if let Some(slots) = self.block_inventories.get_mut(&pos) {
-                            let idx = slot as usize;
-                            if idx < slots.len() {
-                                let cur = slots[idx].clone();
-                                slots[idx] = container_click_slot(&cur, button, &carried);
-                            }
-                        }
-                    }
-                }
+            C2S::ContainerClick { container_id, state_id, slot, button, click_type, carried: _ } => {
+                // MC `ServerGamePacketListenerImpl.handleContainerClick` —
+                // apply on the server menu (same authority as the local
+                // `ServerCommand::ContainerClick`).
+                self.apply_menu_click(container_id, state_id, slot, button, click_type);
             }
-            C2S::ContainerClose { container_id: _ } => {
-                // MC `doCloseContainer` — the menu is discarded; contents
-                // were already applied by clicks. The remote UI has no
-                // write-back packet, so nothing else to do.
+            C2S::OpenMenu { kind, pos } => {
+                // The client opened a menu screen; the server builds the
+                // authoritative menu (metavox addition — MC opens server-side
+                // via `player.openMenu`).
+                self.open_menu(&kind, pos);
+            }
+            C2S::ContainerClose { container_id } => {
+                // MC `ServerboundContainerClosePacket` → `removed()`.
+                self.close_menu(container_id);
+            }
+            C2S::PlaceRecipe { grid } => {
+                // MC `ServerboundPlaceRecipePacket` → `ServerPlaceRecipe`.
+                self.place_recipe(grid);
             }
             C2S::ContainerButton { .. } => {
                 // MC `handleContainerButtonClick` — no button-driven menus
@@ -22620,6 +22929,29 @@ impl SimState {
             self.stats.award("used", &stack.item.0, 1);
         }
         if result != metavox_core::behavior::InteractionResult::Pass {
+            // MC `Item.use` → `player.getCooldowns().addCooldown(stack, ticks)`: 
+            // items whose `UseCooldown` component asks for a cooldown start it
+            // on a successful use (ender pearl, wind charge, ...).
+            let cooldown = stack
+                .components
+                .use_cooldown()
+                .cloned()
+                .or_else(|| {
+                    self.item_registry
+                        .get(&stack.item)
+                        .and_then(|p| p.default_components.use_cooldown().cloned())
+                });
+            if let Some(cd) = cooldown {
+                if cd.seconds > 0.0 {
+                    let group = cd
+                        .cooldown_group
+                        .clone()
+                        .unwrap_or_else(|| stack.item.0.clone());
+                    let ticks = (cd.seconds * 20.0).round() as i32;
+                    self.item_cooldowns
+                        .insert(group, (self.cooldown_tick + ticks, ticks));
+                }
+            }
             if let Some(inv) = self
                 .entity_world
                 .world

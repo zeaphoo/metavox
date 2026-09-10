@@ -3431,7 +3431,7 @@ impl BlockContainerUi {
         match kind {
             "hopper" => 5,
             "dispenser" | "dropper" => 9,
-            "shulker_box" => 27,
+            "chest" | "shulker_box" => 27,
             _ => 9,
         }
     }
@@ -3501,6 +3501,7 @@ pub fn render_block_container_screen(
     let title = match state.kind.as_str() {
         "hopper" => "Hopper",
         "dispenser" | "dropper" => "Dispenser",
+        "chest" => "Chest",
         "shulker_box" => "Shulker Box",
         _ => "Container",
     };
@@ -3520,10 +3521,19 @@ pub fn render_block_container_screen(
     container_frame(ctx, title, panel_w, panel_h, gui, bg, |ui, origin| {
         let mut action = InventoryAction::None;
         let (px, py) = (origin.x, origin.y);
+        // MC `AbstractContainerScreen` slotId -999: a click on a non-slot
+        // area returns the cursor stack (registered before the slots so they
+        // stay on top).
+        let outside = ui.interact(
+            ui.max_rect(),
+            ui.id().with("container_outside"),
+            egui::Sense::click(),
+        );
+        state.container.hovered_slot = None;
         // Shulker boxes: two-part `generic_54` blit (MC `ContainerScreen.
         // renderBg` — container region v=0..rows*18+17, player region
         // v=126..126+96).
-        if state.kind == "shulker_box" {
+        if state.kind == "shulker_box" || state.kind == "chest" {
             if let Some(g) = gui {
                 let rows = 3u32;
                 let top_h = rows * 18 + 17;
@@ -3603,6 +3613,11 @@ pub fn render_block_container_screen(
             icons,
         );
         render_carried(ui, &state.container, icons);
+        // MC `-999`: forward the outside-slot click (the server menu returns
+        // the cursor stack to the inventory).
+        if outside.clicked() && !state.container.carried.is_empty() {
+            state.container.clicked(-999, 0, crate::container::ClickType::Pickup);
+        }
         if esc_closes(ctx) {
             action = InventoryAction::Close;
         }
@@ -3638,6 +3653,9 @@ pub fn render_furnace_screen(
         slots.push(Slot::new().with_stack(player.container.slots[PlayerContainer::HOTBAR_START + i].item.clone()));
     }
     let mut container = Container::new(slots);
+    // MC `AbstractContainerMenu.getCarried`: the cursor stack lives in the
+    // shared player container so it survives across frames.
+    container.carried = std::mem::take(&mut player.container.carried);
     const INV_START: usize = 3;
     const HOTBAR_START: usize = 30;
 
@@ -3646,6 +3664,13 @@ pub fn render_furnace_screen(
     let action = container_frame(ctx, title, 176.0, 166.0, gui, Some("container/furnace"), |ui, origin| {
         let mut action = InventoryAction::None;
         let (px, py) = (origin.x, origin.y);
+        // MC `AbstractContainerScreen` slotId -999: an outside-slot click
+        // returns the cursor stack to the inventory.
+        let outside = ui.interact(
+            ui.max_rect(),
+            ui.id().with("furnace_outside"),
+            egui::Sense::click(),
+        );
         // Input slot (left).
         render_slot(ui, &mut container, 0, px + 56.0, py + 17.0, item_registry, icons);
         // Fuel slot (bottom-left).
@@ -3680,11 +3705,18 @@ pub fn render_furnace_screen(
         // Player inventory (MC: main 3×9 at 8,84, hotbar at 8,142).
         render_player_slots(ui, &mut container, INV_START, HOTBAR_START, px + 8.0, py + 84.0, item_registry, icons);
         render_carried(ui, &container, icons);
+        if outside.clicked() && !container.carried.is_empty() {
+            action = InventoryAction::DropCarried;
+        }
         if esc_closes(ctx) {
             action = InventoryAction::Close;
         }
         action
     });
+
+    // Persist the cursor stack back into the shared player container (MC
+    // `AbstractContainerMenu.getCarried` survives across frames).
+    player.container.carried = container.carried.clone();
 
     // Sync the furnace slots back into the block entity (MC
     // `AbstractFurnaceMenu.removed` / `slotsChanged`).
@@ -3778,6 +3810,15 @@ pub fn render_merchant_screen(
     container_frame(ctx, "Merchant", 276.0, 168.0, gui, Some("container/villager"), |ui, origin| {
         let mut action = InventoryAction::None;
         let (px, py) = (origin.x, origin.y);
+
+        // MC `AbstractContainerScreen` slotId -999: a click on a non-slot
+        // area returns the cursor stack, like the inventory/container screens.
+        let outside = ui.interact(
+            ui.max_rect(),
+            ui.id().with("merchant_outside"),
+            egui::Sense::click(),
+        );
+        player.container.hovered_slot = None;
 
         // Trade list (left column, MC `MerchantScreen` scroll list).
         let list_rect = egui::Rect::from_min_size(
@@ -3918,6 +3959,9 @@ pub fn render_merchant_screen(
         icons,
         );
         render_carried(ui, &player.container, icons);
+        if outside.clicked() && !player.container.carried.is_empty() {
+            action = InventoryAction::DropCarried;
+        }
         if esc_closes(ctx) {
             action = InventoryAction::Close;
         }

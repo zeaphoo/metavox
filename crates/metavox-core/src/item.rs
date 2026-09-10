@@ -125,6 +125,26 @@ impl ItemStack {
         }
     }
 
+    /// Whether this stack can stack together with `other` — MC
+    /// `ItemStack.isSameItemSameComponents` + `isStackable`: the same item
+    /// type with identical damage and components. Used everywhere the GUI
+    /// decides whether two stacks merge (container clicks, quick-move,
+    /// drag distribution, pickup-all, inventory auto-stacking).
+    pub fn can_merge(&self, other: &ItemStack) -> bool {
+        !self.is_empty()
+            && !other.is_empty()
+            && self.item == other.item
+            && self.damage == other.damage
+            && self.components.same_components(&other.components)
+    }
+
+    /// Whether this stack is damaged (MC `ItemStack.isDamaged`): has a
+    /// durability bar and current damage > 0. Damaged stacks never merge
+    /// with others (MC `ItemStack.isStackable`).
+    pub fn is_damaged(&self) -> bool {
+        self.max_damage() > 0 && self.component_damage() > 0
+    }
+
     /// Try to merge another stack into this one.
     /// Returns the remainder that didn't fit.
     pub fn merge(&mut self, other: &ItemStack) -> ItemStack {
@@ -133,10 +153,7 @@ impl ItemStack {
             return ItemStack::empty();
         }
 
-        if self.item != other.item
-            || self.damage != other.damage
-            || !self.components.same_components(&other.components)
-        {
+        if !self.can_merge(other) {
             return other.clone();
         }
 

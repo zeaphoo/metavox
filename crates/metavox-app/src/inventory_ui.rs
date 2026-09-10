@@ -36,6 +36,10 @@ pub enum InventoryAction {
     /// A crafting result was taken: (item id, count) pairs for the
     /// ITEM_CRAFTED stat (MC `ItemStack.onCraftedBy`).
     Crafted(Vec<(String, i32)>),
+    /// The cursor stack was dropped on a non-slot area — MC
+    /// `AbstractContainerScreen` slotId -999. The game layer returns it to
+    /// the inventory (the engine has no screen-level item-entity spawn).
+    DropCarried,
 }
 
 /// Render the player inventory screen (E key).
@@ -81,6 +85,20 @@ pub fn render_inventory_screen(
             ..Default::default()
         })
         .show(ctx, |ui| {
+            // MC `AbstractContainerScreen`: any click on a non-slot area with
+            // items on the cursor drops the carried stack (slotId -999).
+            // Registered before the slot widgets so they stay on top and
+            // consume their own clicks; the game layer returns the stack to
+            // the inventory (no screen-level item-entity spawn in the engine).
+            let outside = ui.interact(
+                ui.max_rect(),
+                ui.id().with("inventory_outside"),
+                egui::Sense::click(),
+            );
+            // Number-key SWAP / offhand swap read the hovered slot; clear it
+            // and let `render_slot` set it for this frame.
+            container.container.hovered_slot = None;
+
             let avail = ui.available_size();
 
             // Panel dimensions
@@ -309,6 +327,12 @@ pub fn render_inventory_screen(
                         }
                     }
                 }
+            }
+
+            // MC `-999`: forward the outside-slot click like any other — the
+            // server menu returns the cursor stack to the inventory.
+            if outside.clicked() && !container.container.carried.is_empty() {
+                container.container.clicked(-999, 0, ClickType::Pickup);
             }
         });
 
@@ -556,11 +580,15 @@ pub fn render_recipe_book(
             }
             // Shaped patterns are row-major width×height; the 2×2 grid is
             // left-aligned like MC's recipe book placement.
-            for (i, item) in fill.into_iter().enumerate() {
+            for (i, item) in fill.iter().enumerate() {
                 if i < 4 {
-                    container.container.slots[i].item = item.unwrap_or_default();
+                    container.container.slots[i].item =
+                        item.clone().unwrap_or_default();
                 }
             }
+            // Forward the fill to the server (MC `ServerboundPlaceRecipePacket`
+            // → `ServerPlaceRecipe` moves the ingredients authoritatively).
+            container.container.pending_recipe_grid = Some(fill);
         }
         y += 17.0;
         placed += 1;
@@ -616,9 +644,10 @@ pub fn render_slot(
     ui.painter().hline(rect.left()..=rect.right(), rect.bottom(), Stroke::new(1.0, SLOT_BORDER_DARK));
     ui.painter().vline(rect.right(), rect.top()..=rect.bottom(), Stroke::new(1.0, SLOT_BORDER_DARK));
 
-    // Hover highlight
+    // Hover highlight + hovered-slot tracking (number-key SWAP / offhand swap).
     if response.hovered() {
         ui.painter().rect_filled(rect, 0.0, SLOT_HOVER);
+        container.hovered_slot = Some(slot_idx);
     }
 
     // Item icon — real vanilla texture when available, else the flat
@@ -636,6 +665,21 @@ pub fn render_slot(
             if !icon_ok {
                 let color = item_color(&slot.item.item.0);
                 ui.painter().rect_filled(inset, 2.0, color);
+            }
+
+            // MC `GuiGraphics.renderItemCooldown`: a translucent band covering
+            // the bottom `16 * percent` of the slot (0x7FFFFFFF = white@50%).
+            if let Some(pct) = cooldown_percent(&slot.item, item_registry, &container.cooldowns) {
+                let top = rect.top() + (16.0 * (1.0 - pct)).floor();
+                let bottom = (top + (16.0 * pct).ceil()).min(rect.bottom());
+                ui.painter().rect_filled(
+                    Rect::from_min_max(
+                        Pos2::new(rect.left(), top),
+                        Pos2::new(rect.right(), bottom),
+                    ),
+                    0.0,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 127),
+                );
             }
 
             if slot.item.count > 1 {
@@ -656,10 +700,29 @@ pub fn render_slot(
         container.clicked(slot_idx as i32, 0, ClickType::PickupAll);
         return;
     }
-    // QUICK_CRAFT drag: begin on the source slot, add target slots while
-    // the pointer is over them, distribute on release.
+    // QUICK_CRAFT drag: begin on the source slot while the cursor holds
+    // items, add target slots while the pointer is over them, distribute on
+    // release. Left-drag = split evenly (MC mode 0), right-drag = one per
+    // slot (MC mode 1); egui drags are button-agnostic, so the mode comes
+    // from the button held on the frame the drag starts.
+    if (response.drag_started()
+        || response.drag_started_by(egui::PointerButton::Secondary))
+        && !container.carried.is_empty()
+    {
+        let mode: u8 = if response.drag_started_by(egui::PointerButton::Secondary) {
+            1
+        } else {
+            0
+        };
+        container.clicked(
+            slot_idx as i32,
+            Container::quick_craft_button(mode, 0),
+            ClickType::QuickCraft,
+        );
+        return;
+    }
     if container.is_dragging() {
-        if response.drag_stopped() {
+        if response.drag_stopped() || response.drag_stopped_by(egui::PointerButton::Secondary) {
             container.clicked(
                 slot_idx as i32,
                 Container::quick_craft_button(container.drag_mode(), 2),
@@ -672,16 +735,6 @@ pub fn render_slot(
                 ClickType::QuickCraft,
             );
         }
-        return;
-    }
-    if response.drag_started() && container.carried.is_empty() {
-        // Left-drag = split evenly, right-drag = one per slot (MC modes 0/1).
-        let mode: u8 = if response.secondary_clicked() { 1 } else { 0 };
-        container.clicked(
-            slot_idx as i32,
-            Container::quick_craft_button(mode, 0),
-            ClickType::QuickCraft,
-        );
         return;
     }
     if response.clicked() {
@@ -764,6 +817,35 @@ pub fn draw_panel(ui: &Ui, rect: Rect) {
     // Dark border (bottom-right)
     painter.hline(rect.left()..=rect.right(), rect.bottom(), Stroke::new(2.0, PANEL_BORDER_DARK));
     painter.vline(rect.right(), rect.top()..=rect.bottom(), Stroke::new(2.0, PANEL_BORDER_DARK));
+}
+
+/// MC `ItemCooldowns.getCooldownPercent`: the remaining fraction for a stack,
+/// resolved through its `UseCooldown` component group (item id by default).
+/// Returns `None` when the stack is not on cooldown.
+pub fn cooldown_percent(
+    item: &ItemStack,
+    item_registry: &metavox_core::item::ItemRegistry,
+    cooldowns: &[(String, i32, i32)],
+) -> Option<f32> {
+    if item.is_empty() || cooldowns.is_empty() {
+        return None;
+    }
+    let group = item_registry
+        .get(&item.item)
+        .and_then(|p| p.default_components.use_cooldown())
+        .and_then(|c| c.cooldown_group.clone())
+        .unwrap_or_else(|| item.item.0.clone());
+    cooldowns
+        .iter()
+        .find(|(g, _, _)| *g == group)
+        .map(|(_, remaining, total)| {
+            if *total <= 0 {
+                0.0
+            } else {
+                (*remaining as f32 / *total as f32).clamp(0.0, 1.0)
+            }
+        })
+        .filter(|p| *p > 0.0)
 }
 
 /// Deterministic color from item ID for placeholder rendering.

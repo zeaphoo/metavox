@@ -112,29 +112,68 @@ impl PlayerInventory {
         self.items.iter().position(|s| s.is_empty())
     }
 
-    /// Find a slot that can accept the given item (same item with space, or empty).
+    /// Find a slot that can accept the given item (same item with space, or
+    /// empty). Damaged items only fit empty slots (MC `findSlotForItem`);
+    /// stackable items prefer the selected hotbar slot first.
     pub fn find_slot_for_item(&self, item: &ItemStack) -> Option<usize> {
-        // First try to find a stack of the same item with space.
+        // Damaged items never stack — an empty slot only.
+        if item.is_damaged() {
+            return self.find_empty_slot();
+        }
+
+        // The selected hotbar slot takes priority (MC `Inventory.add`).
+        let selected = &self.items[self.selected];
+        if selected.can_merge(item) && selected.count < selected.max_stack_size() {
+            return Some(self.selected);
+        }
+
+        // Then scan the main 36.
         for (i, slot) in self.items.iter().enumerate() {
-            if !slot.is_empty()
-                && slot.item == item.item
-                && slot.count < slot.max_stack_size()
-            {
+            if slot.can_merge(item) && slot.count < slot.max_stack_size() {
                 return Some(i);
             }
         }
 
-        // Then try to find an empty slot.
         self.find_empty_slot()
     }
 
     /// Add an item to the inventory. Returns the remainder that didn't fit.
+    ///
+    /// Mirrors MC `Inventory.add` (Inventory.java:183-229): damaged items
+    /// go straight to an empty slot; stackable items merge into the selected
+    /// hotbar slot first, then the offhand, then the remaining 36 slots;
+    /// leftovers fill empty slots.
     pub fn add_item(&mut self, mut item: ItemStack) -> ItemStack {
         if item.is_empty() {
             return ItemStack::empty();
         }
 
-        // First try to merge with existing stacks.
+        // MC `Inventory.add`: damaged items never stack — pick the first
+        // empty slot directly.
+        if item.is_damaged() {
+            for slot in &mut self.items {
+                if slot.is_empty() {
+                    *slot = item.clone();
+                    return ItemStack::empty();
+                }
+            }
+            return item;
+        }
+
+        // 1. Merge into the selected hotbar slot first, then the offhand
+        //    (MC `Inventory.add` starts at the selected slot).
+        let remainder = self.items[self.selected].merge(&item);
+        item = remainder;
+        if item.is_empty() {
+            return ItemStack::empty();
+        }
+        let remainder = self.offhand.merge(&item);
+        item = remainder;
+        if item.is_empty() {
+            return ItemStack::empty();
+        }
+
+        // 2. Merge with existing stacks across the main 36.
         for slot in &mut self.items {
             if slot.is_empty() {
                 continue;
@@ -146,7 +185,7 @@ impl PlayerInventory {
             }
         }
 
-        // Then try empty slots.
+        // 3. Then fill empty slots.
         for slot in &mut self.items {
             if slot.is_empty() {
                 *slot = item.clone();
@@ -223,27 +262,37 @@ impl PlayerInventory {
             .chain(std::iter::once(&mut self.offhand))
     }
 
-    /// Save inventory to NBT-compatible format.
-    /// Returns a list of (slot, item_id, count) tuples.
+    /// Save inventory to NBT-compatible format (slot, item_id, count).
+    /// Legacy: item data (damage/components) is dropped — see `to_stack_list`.
     pub fn to_slot_list(&self) -> Vec<(i32, String, i32)> {
+        self.to_stack_list()
+            .into_iter()
+            .map(|(slot, s)| (slot, s.item.0.clone(), s.count))
+            .collect()
+    }
+
+    /// Save the inventory with full item data — MC `Inventory.save`
+    /// equivalent: every stack keeps its damage and components. Slots match
+    /// the NBT layout: 0-35 main, 36-39 armor, 40 offhand.
+    pub fn to_stack_list(&self) -> Vec<(i32, ItemStack)> {
         let mut result = Vec::new();
 
         for (i, slot) in self.items.iter().enumerate() {
             if !slot.is_empty() {
-                result.push((i as i32, slot.item.0.clone(), slot.count));
+                result.push((i as i32, slot.clone()));
             }
         }
 
         // Armor slots are 36-39 in MC's format.
         for (i, slot) in self.armor.iter().enumerate() {
             if !slot.is_empty() {
-                result.push((36 + i as i32, slot.item.0.clone(), slot.count));
+                result.push((36 + i as i32, slot.clone()));
             }
         }
 
         // Offhand is slot 40.
         if !self.offhand.is_empty() {
-            result.push((40, self.offhand.item.0.clone(), self.offhand.count));
+            result.push((40, self.offhand.clone()));
         }
 
         result
@@ -299,20 +348,22 @@ mod tests {
         let item = ItemStack::new(ItemId::new("minecraft:stone"), 48);
         let remainder = inv.add_item(item);
 
-        // First slot should be full (64).
+        // Selected slot (0) fills to 64 first, then the offhand takes the
+        // remaining 16 (MC `Inventory.addResource`: selected → offhand →
+        // main 36).
         assert_eq!(inv.get(0).unwrap().count, 64);
-        // Remaining 16 should go to the next empty slot (slot 1).
-        assert_eq!(inv.get(1).unwrap().count, 16);
+        assert_eq!(inv.get_offhand().count, 16);
         assert!(remainder.is_empty());
     }
 
     #[test]
     fn test_add_item_overflow() {
         let mut inv = PlayerInventory::new();
-        // Fill all slots with stone.
+        // Fill all slots with stone (main 36 + offhand).
         for i in 0..INVENTORY_SIZE {
             inv.set(i, ItemStack::new(ItemId::new("minecraft:stone"), 64));
         }
+        inv.set_offhand(ItemStack::new(ItemId::new("minecraft:stone"), 64));
 
         let item = ItemStack::new(ItemId::new("minecraft:stone"), 32);
         let remainder = inv.add_item(item);

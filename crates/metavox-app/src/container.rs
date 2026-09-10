@@ -57,9 +57,12 @@ impl Slot {
     }
 
     pub fn may_accept(&self, item: &ItemStack) -> bool {
+        // Empty slots accept anything placeable; filled slots only accept
+        // stacks that can actually merge (same item + damage + components,
+        // MC `Slot.mayPlace` + `ItemStack.isSameItemSameComponents`).
         self.may_place
             && (self.item.is_empty()
-                || (self.item.item == item.item && self.item.count < self.max_stack_size()))
+                || (self.item.can_merge(item) && self.item.count < self.max_stack_size()))
     }
 }
 
@@ -94,6 +97,34 @@ pub enum ClickType {
     PickupAll,
 }
 
+impl ClickType {
+    /// Wire form (MC `ClickType` ordinal, `AbstractContainerMenu`).
+    pub fn to_u8(self) -> u8 {
+        match self {
+            ClickType::Pickup => 0,
+            ClickType::QuickMove => 1,
+            ClickType::Swap => 2,
+            ClickType::Clone => 3,
+            ClickType::Throw => 4,
+            ClickType::QuickCraft => 5,
+            ClickType::PickupAll => 6,
+        }
+    }
+
+    /// Parse the wire form (unknown values fall back to PICKUP).
+    pub fn from_u8(v: u8) -> ClickType {
+        match v {
+            1 => ClickType::QuickMove,
+            2 => ClickType::Swap,
+            3 => ClickType::Clone,
+            4 => ClickType::Throw,
+            5 => ClickType::QuickCraft,
+            6 => ClickType::PickupAll,
+            _ => ClickType::Pickup,
+        }
+    }
+}
+
 /// Which mouse button triggered the click.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClickButton {
@@ -104,8 +135,44 @@ pub enum ClickButton {
     Key(i32),
 }
 
+/// QUICK_MOVE routing rule — mirrors MC's per-menu `quickMoveStack`
+/// (`InventoryMenu`, `ChestMenu`); the default scans every other slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickMoveRule {
+    /// Move into any other slot that accepts the item (generic fallback).
+    Generic,
+    /// Player inventory menu: craft/armor/offhand → player region, armor
+    /// items auto-equip, shield → offhand, main ↔ hotbar.
+    Player,
+    /// Chest: chest region ↔ player inventory region.
+    Chest { chest_size: usize },
+}
+
+/// Container slot count by menu kind (MC `ChestMenu` 27, `HopperMenu` 5,
+/// `DispenserMenu` 9) — shared by the client `BlockContainerUi` layout and
+/// the server-side menu builder.
+pub fn block_container_slot_count(kind: &str) -> usize {
+    match kind {
+        "hopper" => 5,
+        "dispenser" | "dropper" => 9,
+        "chest" | "shulker_box" => 27,
+        _ => 9,
+    }
+}
+
+/// A slot click applied locally this frame, forwarded to the server as
+/// `ServerCommand::ContainerClick` (MC
+/// `MultiPlayerGameMode.handleInventoryMouseClick`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingClick {
+    pub slot: i32,
+    pub button: i32,
+    pub click_type: ClickType,
+}
+
 /// A container holds slots and manages interactions.
 /// Mirrors MC's `AbstractContainerMenu`.
+#[derive(Clone)]
 pub struct Container {
     pub slots: Vec<Slot>,
     pub carried: ItemStack,
@@ -118,6 +185,31 @@ pub struct Container {
     /// First slot of the player hotbar within this container (MC SWAP
     /// target range); `None` for containers without a hotbar.
     pub hotbar_start: Option<usize>,
+    /// QUICK_MOVE routing rule (MC `quickMoveStack` per menu type).
+    pub quick_move_rule: QuickMoveRule,
+    /// The last slot the pointer hovered over on this screen (MC
+    /// `getSlotAt(mouseX, mouseY)`), used by number-key SWAP and the
+    /// offhand swap key. Cleared at the start of each screen frame.
+    pub hovered_slot: Option<usize>,
+    /// Whether middle-click CLONE is allowed (creative gate, MC
+    /// `hasInfiniteMaterials`). Set by the screen layer from the game mode.
+    pub allow_clone: bool,
+    /// Item cooldowns mirrored from the server snapshot (MC `ItemCooldowns`):
+    /// cooldown group → (remaining ticks, total ticks). Drives the slot
+    /// cooldown overlay (MC `GuiGraphics.renderItemCooldown`).
+    pub cooldowns: Vec<(String, i32, i32)>,
+    /// MC `AbstractContainerMenu.containerId` (0 = player inventory).
+    pub menu_id: u8,
+    /// MC `AbstractContainerMenu.stateId` — mirrored from the server; echoed
+    /// back with each click so the server can detect a missed sync.
+    pub state_id: i32,
+    /// Clicks applied locally this frame (optimistic prediction), drained and
+    /// forwarded to the server after the screen renders.
+    pub pending_clicks: Vec<PendingClick>,
+    /// Recipe-book fill request (MC `ServerboundPlaceRecipePacket`): the
+    /// desired 2×2 grid (4 slots), forwarded to the server so it moves the
+    /// ingredients out of the player inventory authoritatively.
+    pub pending_recipe_grid: Option<Vec<Option<ItemStack>>>,
 }
 
 impl Container {
@@ -129,6 +221,14 @@ impl Container {
             drag_mode: 0,
             dragging: false,
             hotbar_start: None,
+            quick_move_rule: QuickMoveRule::Generic,
+            hovered_slot: None,
+            allow_clone: false,
+            cooldowns: Vec::new(),
+            menu_id: 0,
+            state_id: 0,
+            pending_clicks: Vec::new(),
+            pending_recipe_grid: None,
         }
     }
 
@@ -170,6 +270,13 @@ impl Container {
     ///
     /// Mirrors `AbstractContainerMenu.clicked(slotId, button, clickType, player)`.
     pub fn clicked(&mut self, slot_id: i32, button: i32, click_type: ClickType) {
+        // Record the click for the server-authoritative menu (MC sends the
+        // packet *and* applies locally — optimistic prediction).
+        self.pending_clicks.push(PendingClick {
+            slot: slot_id,
+            button,
+            click_type,
+        });
         match click_type {
             ClickType::Pickup => self.click_pickup(slot_id, button),
             ClickType::QuickMove => self.click_quick_move(slot_id),
@@ -232,7 +339,7 @@ impl Container {
                         self.carried = ItemStack::empty();
                     }
                 }
-            } else if self.slots[idx].item.item == self.carried.item {
+            } else if self.slots[idx].item.can_merge(&self.carried) {
                 // Same item — merge
                 let max = self.slots[idx].max_stack_size();
                 let space = max - self.slots[idx].item.count;
@@ -286,21 +393,31 @@ impl Container {
         }
     }
 
-    /// Move items from slot `from` into the appropriate target range.
-    /// Default: try to move into any other slot that accepts the item.
-    /// Containers override this for specific routing (e.g. player inv → container).
+    /// Move items from slot `from` into the appropriate target range — MC
+    /// `quickMoveStack` routed by menu type (`QuickMoveRule`).
     pub fn quick_move_stack(&mut self, from: usize, item: &ItemStack) -> i32 {
+        match self.quick_move_rule {
+            QuickMoveRule::Generic => self.move_to_range(from, 0..self.slots.len(), item),
+            QuickMoveRule::Player => self.quick_move_player(from, item),
+            QuickMoveRule::Chest { chest_size } => self.quick_move_chest(from, item, chest_size),
+        }
+    }
+
+    /// Move `item` into `range` (MC `moveItemStackTo`): fill existing
+    /// mergeable stacks first, then empty slots. Skips the source slot.
+    fn move_to_range(&mut self, from: usize, range: std::ops::Range<usize>, item: &ItemStack) -> i32 {
         let mut remaining = item.count;
 
-        // First pass: merge with existing stacks
-        for (i, slot) in self.slots.iter_mut().enumerate() {
+        // First pass: merge with existing stacks.
+        for i in range.clone() {
             if i == from || remaining <= 0 {
                 continue;
             }
+            let Some(slot) = self.slots.get_mut(i) else { continue };
             if !slot.may_place {
                 continue;
             }
-            if !slot.item.is_empty() && slot.item.item == item.item {
+            if slot.item.can_merge(item) {
                 let space = slot.max_stack_size() - slot.item.count;
                 let to_move = remaining.min(space);
                 if to_move > 0 {
@@ -310,11 +427,12 @@ impl Container {
             }
         }
 
-        // Second pass: fill empty slots
-        for (i, slot) in self.slots.iter_mut().enumerate() {
+        // Second pass: fill empty slots.
+        for i in range {
             if i == from || remaining <= 0 {
                 continue;
             }
+            let Some(slot) = self.slots.get_mut(i) else { continue };
             if !slot.may_place {
                 continue;
             }
@@ -333,23 +451,82 @@ impl Container {
         item.count - remaining
     }
 
+    /// MC `InventoryMenu.quickMoveStack`: crafted results / armor / offhand
+    /// move into the player region; armor items auto-equip into their empty
+    /// armor slot, shields into the offhand; main ↔ hotbar otherwise.
+    fn quick_move_player(&mut self, from: usize, item: &ItemStack) -> i32 {
+        use PlayerContainer as P;
+
+        // Equipment auto-equip (MC `getEquipmentSlotForItem`) — only when
+        // the source is a main-inventory slot and the target slot is empty.
+        if (P::INV_START..P::INV_END + 1).contains(&from) {
+            if let Some(target) = equip_target(item) {
+                if target != from {
+                    let moved = self.move_to_range(from, target..target + 1, item);
+                    if moved > 0 {
+                        return moved;
+                    }
+                }
+            }
+        }
+
+        match from {
+            // Crafting grid + result, armor, offhand → player region.
+            P::CRAFT_START..=P::RESULT_SLOT
+            | P::ARMOR_START..=P::ARMOR_END
+            | P::OFFHAND_SLOT => self.move_to_range(from, P::INV_START..P::HOTBAR_END + 1, item),
+            // Main → hotbar, fallback to main (reflow).
+            i if (P::INV_START..P::INV_END + 1).contains(&i) => {
+                let moved = self.move_to_range(from, P::HOTBAR_START..P::HOTBAR_END + 1, item);
+                if moved > 0 {
+                    moved
+                } else {
+                    self.move_to_range(from, P::INV_START..P::INV_END + 1, item)
+                }
+            }
+            // Hotbar → main, fallback to hotbar.
+            i if (P::HOTBAR_START..P::HOTBAR_END + 1).contains(&i) => {
+                let moved = self.move_to_range(from, P::INV_START..P::INV_END + 1, item);
+                if moved > 0 {
+                    moved
+                } else {
+                    self.move_to_range(from, P::HOTBAR_START..P::HOTBAR_END + 1, item)
+                }
+            }
+            _ => 0,
+        }
+    }
+
+    /// MC `ChestMenu.quickMoveStack`: chest slots → player inventory,
+    /// player inventory → chest.
+    fn quick_move_chest(&mut self, from: usize, item: &ItemStack, chest_size: usize) -> i32 {
+        if from < chest_size {
+            self.move_to_range(from, chest_size..self.slots.len(), item)
+        } else {
+            self.move_to_range(from, 0..chest_size, item)
+        }
+    }
+
     /// SWAP: number key / offhand key swaps the clicked slot's stack with
-    /// hotbar slot `button` (0-8), or the offhand when `button == 40`
-    /// (MC `AbstractContainerMenu.doClick` SWAP — `getSlot(button)` binds to
-    /// the player inventory's matching slot). Here the swap happens between
-    /// the clicked slot and the hotbar region (`button` is the hotbar index).
+    /// hotbar slot `button` (0-8), or the offhand when `button == 40` (MC
+    /// `AbstractContainerMenu.doClick` SWAP — `getSlot(button)` binds to
+    /// the player inventory's matching slot).
     fn click_swap(&mut self, slot_id: i32, button: i32) {
         if slot_id < 0 || slot_id as usize >= self.slots.len() {
             return;
         }
-        let Some(hotbar) = self.hotbar_start else {
-            return;
-        };
-        if button < 0 || button >= 9 {
-            return;
-        }
         let idx = slot_id as usize;
-        let target = hotbar + button as usize;
+        let target = if button == 40 {
+            // MC `key.swapOffhand` inside a container screen.
+            let Some(off) = self.offhand_slot() else { return };
+            off
+        } else {
+            let Some(hotbar) = self.hotbar_start else { return };
+            if button < 0 || button >= 9 {
+                return;
+            }
+            hotbar + button as usize
+        };
         if target >= self.slots.len() {
             return;
         }
@@ -358,8 +535,24 @@ impl Container {
         self.slots[idx].item = old;
     }
 
-    /// CLONE: middle-click in creative gives a full stack of the item.
+    /// The player offhand slot index for containers whose player region
+    /// includes it (MC `InventoryMenu` slot 45: hotbar + offhand at the very
+    /// end), or `None` for generic containers without an offhand row.
+    pub fn offhand_slot(&self) -> Option<usize> {
+        self.hotbar_start.and_then(|h| {
+            let off = h + 9;
+            (off < self.slots.len() && self.slots.len() == off + 1).then_some(off)
+        })
+    }
+
+    /// CLONE: middle-click in creative gives a full stack of the item
+    /// (gated by `allow_clone` — MC `doClick` CLONE checks
+    /// `hasInfiniteMaterials`).
     fn click_clone(&mut self, slot_id: i32) {
+        // Not in creative → no cloning (MC `hasInfiniteMaterials` gate).
+        if !self.allow_clone {
+            return;
+        }
         if slot_id < 0 || slot_id as usize >= self.slots.len() {
             return;
         }
@@ -416,7 +609,7 @@ impl Container {
                     let idx = slot_id as usize;
                     if !self.drag_slots.contains(&idx) && self.slots[idx].may_place {
                         if self.slots[idx].is_empty()
-                            || self.slots[idx].item.item == self.carried.item
+                            || self.slots[idx].item.can_merge(&self.carried)
                         {
                             self.drag_slots.push(idx);
                         }
@@ -497,14 +690,13 @@ impl Container {
             return;
         }
 
-        let target_item = self.carried.item.clone();
         let max = self.carried.max_stack_size();
 
         for slot in &mut self.slots {
             if self.carried.count >= max {
                 break;
             }
-            if !slot.item.is_empty() && slot.item.item == target_item {
+            if slot.item.can_merge(&self.carried) {
                 let space = max - self.carried.count;
                 let to_take = slot.item.count.min(space);
                 self.carried.count += to_take;
@@ -516,11 +708,62 @@ impl Container {
         }
     }
 
+    /// Mirror a server menu snapshot (MC `ClientPacketListener.initializeContents`
+    /// / `handleContainerSetSlot`): replace slot contents, cursor stack and
+    /// state id with the authoritative values.
+    pub fn mirror_menu(&mut self, state_id: i32, slots: &[ItemStack], carried: &ItemStack) {
+        for (i, item) in slots.iter().enumerate() {
+            if let Some(slot) = self.slots.get_mut(i) {
+                slot.item = item.clone();
+            }
+        }
+        self.state_id = state_id;
+        self.carried = carried.clone();
+    }
+
     /// Called when the container is closed — returns carried items to inventory.
     pub fn on_close(&mut self) -> ItemStack {
         self.drag_slots.clear();
         self.dragging = false;
         std::mem::take(&mut self.carried)
+    }
+}
+
+/// MC `getEquipmentSlotForItem` (approximation sharing `item_beh_armor`'s
+/// registration set): armor items → their PlayerContainer armor slot (5=head
+/// … 8=feet), shields → the offhand slot (45).
+fn equip_target(item: &ItemStack) -> Option<usize> {
+    use metavox_core::item::ArmorSlot;
+
+    let armor = |slot: ArmorSlot| -> usize {
+        let inv_idx = match slot {
+            ArmorSlot::Boots => 0,
+            ArmorSlot::Leggings => 1,
+            ArmorSlot::Chestplate => 2,
+            ArmorSlot::Helmet => 3,
+        };
+        PlayerContainer::ARMOR_END - inv_idx
+    };
+
+    let id = &item.item.0;
+    for mat in ["leather", "chainmail", "iron", "golden", "diamond", "netherite"] {
+        let base = format!("minecraft:{mat}_");
+        if let Some(suffix) = id.strip_prefix(&base) {
+            let slot = match suffix {
+                "helmet" => ArmorSlot::Helmet,
+                "chestplate" => ArmorSlot::Chestplate,
+                "leggings" => ArmorSlot::Leggings,
+                "boots" => ArmorSlot::Boots,
+                _ => return None,
+            };
+            return Some(armor(slot));
+        }
+    }
+    match id.as_str() {
+        "minecraft:turtle_helmet" => Some(armor(ArmorSlot::Helmet)),
+        "minecraft:elytra" => Some(armor(ArmorSlot::Chestplate)),
+        "minecraft:shield" => Some(PlayerContainer::OFFHAND_SLOT),
+        _ => None,
     }
 }
 
@@ -574,6 +817,7 @@ impl PlayerContainer {
 
         let mut container = Container::new(slots);
         container.hotbar_start = Some(Self::HOTBAR_START);
+        container.quick_move_rule = QuickMoveRule::Player;
         PlayerContainer { container }
     }
 
@@ -653,6 +897,7 @@ impl ChestContainer {
 
         let mut container = Container::new(slots);
         container.hotbar_start = Some(chest_size + 27);
+        container.quick_move_rule = QuickMoveRule::Chest { chest_size };
         ChestContainer {
             container,
             rows,
@@ -683,6 +928,16 @@ mod tests {
 
     fn dirt(count: i32) -> ItemStack {
         ItemStack::new(ItemId::new("minecraft:dirt"), count)
+    }
+
+    /// A damaged sword (MC: same item type, different damage => not stackable).
+    fn sword(damage: i32) -> ItemStack {
+        ItemStack {
+            item: ItemId::new("minecraft:stone_sword"),
+            count: 1,
+            damage,
+            components: metavox_core::component::DataComponentMap::new(),
+        }
     }
 
     #[test]
@@ -723,6 +978,38 @@ mod tests {
         c.clicked(0, 1, ClickType::Pickup);
         assert_eq!(c.carried.count, 31);
         assert_eq!(c.slots[0].item.count, 1);
+    }
+
+    #[test]
+    fn test_damaged_items_swap_not_merge_on_pickup() {
+        // MC `isSameItemSameComponents`: two stacks of the same item with
+        // different damage must swap, never merge.
+        let mut c = Container::new(vec![Slot::new()]);
+        c.slots[0].item = sword(15);
+        c.carried = sword(3);
+
+        c.clicked(0, 0, ClickType::Pickup);
+
+        assert_eq!(c.slots[0].item.damage, 3);
+        assert_eq!(c.carried.damage, 15);
+        assert_eq!(c.slots[0].item.count, 1);
+        assert_eq!(c.carried.count, 1);
+    }
+
+    #[test]
+    fn test_quick_move_does_not_merge_damaged_items() {
+        // Different damage => can't merge; the stack moves whole into the
+        // next empty slot instead of merging into the damaged stack.
+        let mut c = Container::new(vec![Slot::new(), Slot::new(), Slot::new()]);
+        c.slots[0].item = sword(3);
+        c.slots[1].item = sword(40);
+
+        c.clicked(0, 0, ClickType::QuickMove);
+
+        assert!(c.slots[0].is_empty());
+        assert_eq!(c.slots[1].item.count, 1);
+        assert_eq!(c.slots[1].item.damage, 40);
+        assert_eq!(c.slots[2].item.damage, 3);
     }
 
     #[test]
@@ -781,6 +1068,7 @@ mod tests {
     fn test_clone() {
         let mut c = Container::new(vec![Slot::new()]);
         c.slots[0].item = stone(1);
+        c.allow_clone = true; // creative mode
 
         c.clicked(0, 2, ClickType::Clone);
         assert_eq!(c.carried.count, 64);
@@ -844,5 +1132,105 @@ mod tests {
         assert_eq!(c.slots[1].item.count, 1);
         assert_eq!(c.slots[2].item.count, 1);
         assert_eq!(c.carried.count, 10);
+    }
+
+    #[test]
+    fn test_player_quick_move_main_to_hotbar() {
+        use PlayerContainer as P;
+        let mut c = PlayerContainer::new();
+        c.container.slots[P::INV_START].item = stone(32);
+
+        c.container.clicked(P::INV_START as i32, 0, ClickType::QuickMove);
+
+        assert!(c.container.slots[P::INV_START].is_empty());
+        assert_eq!(c.container.slots[P::HOTBAR_START].item.count, 32);
+    }
+
+    #[test]
+    fn test_player_quick_move_hotbar_to_main() {
+        use PlayerContainer as P;
+        let mut c = PlayerContainer::new();
+        c.container.slots[P::HOTBAR_START].item = stone(32);
+
+        c.container.clicked(P::HOTBAR_START as i32, 0, ClickType::QuickMove);
+
+        assert!(c.container.slots[P::HOTBAR_START].is_empty());
+        assert_eq!(c.container.slots[P::INV_START].item.count, 32);
+    }
+
+    #[test]
+    fn test_player_quick_move_armor_auto_equips() {
+        use PlayerContainer as P;
+        let mut c = PlayerContainer::new();
+        c.container.slots[P::INV_START].item =
+            ItemStack::new(ItemId::new("minecraft:iron_helmet"), 1);
+
+        c.container.clicked(P::INV_START as i32, 0, ClickType::QuickMove);
+
+        // Iron helmet → head armor slot (ARMOR_END - 3 = 5).
+        assert!(c.container.slots[P::INV_START].is_empty());
+        assert_eq!(c.container.slots[5].item.item, ItemId::new("minecraft:iron_helmet"));
+    }
+
+    #[test]
+    fn test_player_quick_move_shield_to_offhand() {
+        use PlayerContainer as P;
+        let mut c = PlayerContainer::new();
+        c.container.slots[P::INV_START].item =
+            ItemStack::new(ItemId::new("minecraft:shield"), 1);
+
+        c.container.clicked(P::INV_START as i32, 0, ClickType::QuickMove);
+
+        assert!(c.container.slots[P::INV_START].is_empty());
+        assert_eq!(
+            c.container.slots[P::OFFHAND_SLOT].item.item,
+            ItemId::new("minecraft:shield")
+        );
+    }
+
+    #[test]
+    fn test_chest_quick_move_routes_by_region() {
+        let mut c = ChestContainer::new(3);
+        let chest_size = c.chest_size();
+        // Chest slot → player inventory.
+        c.container.slots[0].item = stone(32);
+        c.container.clicked(0, 0, ClickType::QuickMove);
+        assert!(c.container.slots[0].is_empty());
+        assert_eq!(c.container.slots[chest_size].item.count, 32);
+
+        // Player inventory slot → chest.
+        c.container.slots[chest_size].item = dirt(16);
+        c.container.clicked(chest_size as i32, 0, ClickType::QuickMove);
+        assert!(c.container.slots[chest_size].is_empty());
+        assert_eq!(c.container.slots[0].item.item, ItemId::new("minecraft:dirt"));
+    }
+
+    #[test]
+    fn test_swap_offhand_button_40() {
+        use PlayerContainer as P;
+        let mut c = PlayerContainer::new();
+        c.container.slots[0].item = stone(32);
+        c.container.slots[P::OFFHAND_SLOT].item = dirt(5);
+
+        // MC `key.swapOffhand` inside a screen → SWAP with button 40.
+        c.container.clicked(0, 40, ClickType::Swap);
+
+        assert_eq!(c.container.slots[0].item.item, ItemId::new("minecraft:dirt"));
+        assert_eq!(c.container.slots[P::OFFHAND_SLOT].item.item, ItemId::new("minecraft:stone"));
+    }
+
+    #[test]
+    fn test_clone_requires_creative_flag() {
+        let mut c = Container::new(vec![Slot::new()]);
+        c.slots[0].item = stone(1);
+
+        // Not creative → middle-click does nothing.
+        c.clicked(0, 2, ClickType::Clone);
+        assert!(c.carried.is_empty());
+
+        // Creative → full stack cloned to the cursor.
+        c.allow_clone = true;
+        c.clicked(0, 2, ClickType::Clone);
+        assert_eq!(c.carried.count, 64);
     }
 }

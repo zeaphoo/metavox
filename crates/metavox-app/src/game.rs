@@ -637,6 +637,124 @@ fn write_back_inventory(
     }
 }
 
+/// Return a container's carried (cursor) stack to the player inventory and
+/// sync it to the server — used by the Q key and the outside-slot click (MC
+/// `AbstractContainerScreen` slotId -999). The engine has no screen-level
+/// item-entity spawn, so items return to the inventory instead of the world.
+/// A free function so screen closures can pass disjoint `self` field borrows.
+fn return_carried_to_inventory(
+    container: &mut crate::container::Container,
+    cached_inventory: &metavox_entity::PlayerInventory,
+    server: Option<&dyn crate::server::ServerBackend>,
+) {
+    if container.carried.is_empty() {
+        return;
+    }
+    let mut inv = cached_inventory.clone();
+    let carried = std::mem::take(&mut container.carried);
+    let leftover = inv.add_item(carried);
+    if !leftover.is_empty() {
+        // Inventory full — leave the remainder on the cursor.
+        container.carried = leftover;
+    }
+    if let Some(server) = server {
+        server.send(crate::server::ServerCommand::SetInventory(inv));
+    }
+}
+
+/// Close an open block container screen (MC `AbstractContainerMenu.removed`):
+/// return the cursor stack to the player inventory, write the player region
+/// back (`SetInventory`), and persist the container region
+/// (`SetBlockContainer`). A free function so the egui closure can pass
+/// disjoint `self` field borrows.
+fn close_block_container(
+    ui_state: &mut crate::ui::BlockContainerUi,
+    cached_inventory: &metavox_entity::PlayerInventory,
+    server: Option<&dyn crate::server::ServerBackend>,
+) {
+    let n = crate::ui::BlockContainerUi::container_slots(&ui_state.kind);
+    // Player inventory from the cached copy + the screen's player region
+    // (MC's menu slots *are* the player inventory; the engine copies).
+    let mut inv = cached_inventory.clone();
+    for i in 0..27 {
+        inv.set(9 + i, ui_state.container.slots[ui_state.player_start() + i].item.clone());
+    }
+    for i in 0..9 {
+        inv.set(i, ui_state.container.slots[ui_state.hotbar_start() + i].item.clone());
+    }
+    // MC `dropOrPlaceInInventory`: the cursor stack goes back into the
+    // inventory (or, when full, into an empty container slot so nothing is
+    // lost — the engine has no screen-level item-entity spawn).
+    let carried = std::mem::take(&mut ui_state.container.carried);
+    if !carried.is_empty() {
+        let leftover = inv.add_item(carried);
+        if !leftover.is_empty() {
+            if let Some(empty) = ui_state.container.slots[0..n]
+                .iter()
+                .position(|s| s.item.is_empty())
+            {
+                ui_state.container.slots[empty].item = leftover;
+            }
+        }
+    }
+    if let Some(server) = server {
+        server.send(crate::server::ServerCommand::SetInventory(inv));
+        let slots: Vec<_> = ui_state.container.slots[0..n]
+            .iter()
+            .map(|s| s.item.clone())
+            .collect();
+        server.send(crate::server::ServerCommand::SetBlockContainer {
+            pos: ui_state.pos,
+            slots,
+        });
+    }
+}
+
+/// Mirror the server-authoritative menu into a screen container (MC
+/// `ClientPacketListener.initializeContents` / `handleContainerSetSlot`).
+/// `pos` selects a block menu by position; `None` selects the inventory menu.
+fn mirror_server_menu(
+    container: &mut crate::container::Container,
+    menu: Option<&crate::server::ContainerMenuSnapshot>,
+    pos: Option<[i32; 3]>,
+) {
+    let Some(menu) = menu else { return };
+    let matches = match pos {
+        Some(p) => menu.pos == Some(p),
+        None => menu.kind == "inventory",
+    };
+    if !matches {
+        return;
+    }
+    container.menu_id = menu.id;
+    container.mirror_menu(menu.state_id, &menu.slots, &menu.carried);
+}
+
+/// Forward this frame's locally-applied clicks to the server menu (MC
+/// `MultiPlayerGameMode.handleInventoryMouseClick` — the local apply is the
+/// optimistic prediction; the server is authoritative).
+fn forward_pending_clicks(
+    container: &mut crate::container::Container,
+    server: Option<&dyn crate::server::ServerBackend>,
+) {
+    if container.pending_clicks.is_empty() {
+        return;
+    }
+    let menu_id = container.menu_id;
+    let state_id = container.state_id;
+    let clicks: Vec<_> = container.pending_clicks.drain(..).collect();
+    if let Some(server) = server {
+        for c in clicks {
+            server.send(crate::server::ServerCommand::ContainerClick {
+                menu_id,
+                state_id,
+                slot: c.slot as i16,
+                button: c.button as i8,
+                click_type: c.click_type.to_u8(),
+            });
+        }
+    }
+}
 
 impl Game {
     fn new(window: Arc<Window>) -> Self {
@@ -2768,6 +2886,18 @@ impl Game {
                 }
             })
             .collect();
+        // MC `ItemCooldowns.getCooldownPercent` per hotbar slot (0 = ready).
+        let hud_cooldowns: Vec<f32> = hud_hotbar
+            .iter()
+            .map(|stack| {
+                crate::inventory_ui::cooldown_percent(
+                    stack,
+                    &self.item_registry,
+                    &self.cached_snapshot.player_cooldowns,
+                )
+                .unwrap_or(0.0)
+            })
+            .collect();
         let (hud_health, hud_max_health) = (
             self.cached_snapshot.player_health,
             self.cached_snapshot.player_max_health,
@@ -3022,6 +3152,18 @@ impl Game {
                 }
                 AppScreen::Inventory => {
                     if let Some(container) = self.inventory_container.as_mut() {
+                        // Mirror the authoritative server menu (MC
+                        // `ClientboundContainerSetContentPacket`).
+                        mirror_server_menu(
+                            &mut container.container,
+                            self.cached_snapshot.container_menu.as_ref(),
+                            None,
+                        );
+                        // Middle-click CLONE is creative-only (MC
+                        // `hasInfiniteMaterials`); cooldown overlays from the
+                        // server snapshot.
+                        container.container.allow_clone = self.game_mode == GameMode::Creative;
+                        container.container.cooldowns = self.cached_snapshot.player_cooldowns.clone();
                         let action = crate::inventory_ui::render_inventory_screen(
                             ctx,
                             container,
@@ -3033,14 +3175,29 @@ impl Game {
                             self.item_icons.as_ref(),
                             self.gui_tex.as_ref(),
                         );
+                        // Forward the clicks applied this frame (MC
+                        // `handleInventoryMouseClick`).
+                        forward_pending_clicks(&mut container.container, self.server.as_deref());
+                        // Forward a recipe-book fill (MC
+                        // `ServerboundPlaceRecipePacket` → `ServerPlaceRecipe`).
+                        if let Some(grid) = container.container.pending_recipe_grid.take() {
+                            if let Some(ref server) = self.server {
+                                server.send(crate::server::ServerCommand::PlaceRecipe { grid });
+                            }
+                        }
                         match action {
                             crate::inventory_ui::InventoryAction::Close => {
-                                if let Some(mut container_owned) = self.inventory_container.take() {
-                                    write_back_inventory(
-                                        &mut container_owned,
-                                        &self.cached_snapshot.inventory,
-                                        self.server.as_deref(),
-                                    );
+                                // The server menu is authoritative: closing just
+                                // sends `ContainerClose`; the server runs
+                                // `removed()` (carried → inventory) and flushes.
+                                if let Some(container_owned) = self.inventory_container.take() {
+                                    if let Some(ref server) = self.server {
+                                        server.send(
+                                            crate::server::ServerCommand::ContainerClose {
+                                                menu_id: container_owned.container.menu_id,
+                                            },
+                                        );
+                                    }
                                 }
                                 screen = AppScreen::Playing;
                                 set_cursor = Some(true);
@@ -3053,6 +3210,17 @@ impl Game {
                                 self.creative_state.scroll = 0.0;
                                 screen = AppScreen::CreativeInventory;
                                 set_cursor = Some(false);
+                            }
+                            // Non-slot click with a carried stack → return it
+                            // to the inventory (MC `-999`).
+                            crate::inventory_ui::InventoryAction::DropCarried => {
+                                if let Some(container) = self.inventory_container.as_mut() {
+                                    return_carried_to_inventory(
+                                        &mut container.container,
+                                        &self.cached_snapshot.inventory,
+                                        self.server.as_deref(),
+                                    );
+                                }
                             }
                             _ => {}
                         }
@@ -3165,6 +3333,15 @@ impl Game {
                         screen = AppScreen::Playing;
                         set_cursor = Some(true);
                     }
+                    if matches!(action, crate::inventory_ui::InventoryAction::DropCarried) {
+                        if let Some(container) = self.inventory_container.as_mut() {
+                            return_carried_to_inventory(
+                                &mut container.container,
+                                &self.cached_snapshot.inventory,
+                                self.server.as_deref(),
+                            );
+                        }
+                    }
                 }
                 AppScreen::Hopper | AppScreen::Dispenser | AppScreen::ShulkerBox => {
                     if self.block_container_ui.is_none() {
@@ -3181,6 +3358,11 @@ impl Game {
                                 vec![crate::container::Slot::new(); n],
                             ),
                         };
+                        // Number-key SWAP needs the player hotbar offset, and
+                        // middle-click CLONE is creative-only.
+                        ui_state.container.hotbar_start = Some(ui_state.hotbar_start());
+                        ui_state.container.allow_clone = self.game_mode == GameMode::Creative;
+                        ui_state.container.cooldowns = self.cached_snapshot.player_cooldowns.clone();
                         // Prefer the server-synced container for the block the
                         // player last used (MC container menu sync).
                         let inv = &self.cached_snapshot.container_inventories;
@@ -3192,6 +3374,15 @@ impl Game {
                         }
                         self.block_container_ui = Some(ui_state);
                     }
+                    // Mirror the authoritative server menu for this block.
+                    if let Some(ui_state) = self.block_container_ui.as_mut() {
+                        let pos = ui_state.pos;
+                        mirror_server_menu(
+                            &mut ui_state.container,
+                            self.cached_snapshot.container_menu.as_ref(),
+                            Some(pos),
+                        );
+                    }
                     let action = crate::ui::render_block_container_screen(
                         ctx,
                         self.block_container_ui.as_mut().unwrap(),
@@ -3199,14 +3390,34 @@ impl Game {
                      self.item_icons.as_ref(),
                     self.gui_tex.as_ref(),
                     );
+                    // Forward the clicks applied this frame.
+                    if let Some(ui_state) = self.block_container_ui.as_mut() {
+                        forward_pending_clicks(&mut ui_state.container, self.server.as_deref());
+                    }
                     if matches!(action, crate::inventory_ui::InventoryAction::Close) {
-                        if let Some(container) = self.inventory_container.as_mut() {
-                            write_back_inventory(container, &self.cached_snapshot.inventory, self.server.as_deref());
-                            container.from_inventory(&self.cached_snapshot.inventory);
+                        // The server owns the menu: close it and let `removed()`
+                        // flush the container + player regions and the cursor.
+                        if let Some(ui_state) = self.block_container_ui.take() {
+                            if let Some(ref server) = self.server {
+                                server.send(crate::server::ServerCommand::ContainerClose {
+                                    menu_id: ui_state.container.menu_id,
+                                });
+                            }
                         }
-                        self.block_container_ui = None;
                         screen = AppScreen::Playing;
                         set_cursor = Some(true);
+                    }
+                    if matches!(action, crate::inventory_ui::InventoryAction::DropCarried) {
+                        if let Some(ui_state) = self.block_container_ui.as_mut() {
+                            // MC `-999`: the cursor stack returns to the
+                            // inventory via the server menu click.
+                            ui_state.container.clicked(
+                                -999,
+                                0,
+                                crate::container::ClickType::Pickup,
+                            );
+                            forward_pending_clicks(&mut ui_state.container, self.server.as_deref());
+                        }
                     }
                 }
                 AppScreen::Merchant => {
@@ -3223,6 +3434,10 @@ impl Game {
                      self.item_icons.as_ref(),
                     self.gui_tex.as_ref(),
                     );
+                    if let Some(container) = self.inventory_container.as_mut() {
+                        container.container.allow_clone = self.game_mode == GameMode::Creative;
+                        container.container.cooldowns = self.cached_snapshot.player_cooldowns.clone();
+                    }
                     if matches!(action, crate::inventory_ui::InventoryAction::Close) {
                         if let Some(container) = self.inventory_container.as_mut() {
                             write_back_inventory(container, &self.cached_snapshot.inventory, self.server.as_deref());
@@ -3231,6 +3446,15 @@ impl Game {
                         self.merchant_state = None;
                         screen = AppScreen::Playing;
                         set_cursor = Some(true);
+                    }
+                    if matches!(action, crate::inventory_ui::InventoryAction::DropCarried) {
+                        if let Some(container) = self.inventory_container.as_mut() {
+                            return_carried_to_inventory(
+                                &mut container.container,
+                                &self.cached_snapshot.inventory,
+                                self.server.as_deref(),
+                            );
+                        }
                     }
                 }
                 AppScreen::Grindstone => {
@@ -3380,6 +3604,8 @@ impl Game {
                 }
                 AppScreen::CreativeInventory => {
                     if let Some(container) = self.inventory_container.as_mut() {
+                        // Creative screen: CLONE (middle-click) is enabled.
+                        container.container.allow_clone = true;
                         let action = crate::ui::render_creative_screen(
                             ctx,
                             &mut self.creative_state,
@@ -3802,6 +4028,9 @@ impl Game {
                         selected_hotbar: hud_selected,
                         hotbar_items: &hud_hotbar,
                         hotbar_durability: &hud_durability,
+                        hotbar_cooldowns: &hud_cooldowns,
+                        attack_strength: self.cached_snapshot.attack_strength,
+                        icons: self.item_icons.as_ref(),
                         game_mode: hud_game_mode,
                         is_riding: false,
                         title_main,
@@ -7338,6 +7567,15 @@ impl Game {
                         self.inventory_container = Some(container);
                         self.screen = AppScreen::Inventory;
                     }
+                    // Ask the server to build the authoritative menu backing
+                    // the screen we opened (metavox addition; MC opens the menu
+                    // server-side via `player.openMenu`).
+                    if let Some(ref server) = self.server {
+                        server.send(crate::server::ServerCommand::OpenMenu {
+                            kind: "inventory".to_string(),
+                            pos: None,
+                        });
+                    }
                     self.set_cursor_captured(false);
                 }
 
@@ -7390,6 +7628,10 @@ impl Game {
                         server.send(crate::server::ServerCommand::DropSelected);
                     }
                 }
+                // F: swap the held item with the offhand (MC `key.swapOffhand`).
+                if self.options.key_bindings.matches(GameKey::SWAP_OFFHAND, key) {
+                    self.swap_hand_with_offhand();
+                }
                 if key == KeyCode::Escape {
                     self.set_cursor_captured(false);
                     self.screen = AppScreen::Paused;
@@ -7433,6 +7675,17 @@ impl Game {
                 if self.options.key_bindings.matches(GameKey::DROP, key) {
                     self.screen_drop_key();
                 }
+                // F inside the inventory screen: swap the hovered slot with
+                // the offhand (MC `key.swapOffhand` → SWAP button 40).
+                if self.options.key_bindings.matches(GameKey::SWAP_OFFHAND, key) {
+                    if let Some(container) = self.inventory_container.as_mut() {
+                        if let Some(h) = container.container.hovered_slot {
+                            container
+                                .container
+                                .clicked(h as i32, 40, crate::container::ClickType::Swap);
+                        }
+                    }
+                }
             }
             AppScreen::CreativeInventory => {
                 // MC creative screen: digit 1-9 places the carried stack into
@@ -7460,11 +7713,31 @@ impl Game {
                     self.screen = AppScreen::Playing;
                     self.set_cursor_captured(true);
                 }
+                // Q inside the crafting menu (MC `key.drop` THROW): the
+                // cursor stack returns to the inventory.
+                if self.options.key_bindings.matches(GameKey::DROP, key)
+                    && !self.crafting_state.carried.is_empty()
+                {
+                    let carried = std::mem::take(&mut self.crafting_state.carried);
+                    if let Some(ref server) = self.server {
+                        let mut inv = self.cached_snapshot.inventory.clone();
+                        let leftover = inv.add_item(carried);
+                        if !leftover.is_empty() {
+                            self.crafting_state.carried = leftover;
+                        }
+                        server.send(crate::server::ServerCommand::SetInventory(inv));
+                    }
+                }
             }
             AppScreen::Furnace => {
                 if key == KeyCode::Escape {
                     self.screen = AppScreen::Playing;
                     self.set_cursor_captured(true);
+                }
+                // Q inside the furnace menu (MC `key.drop`): the cursor stack
+                // is persisted in the shared player container.
+                if self.options.key_bindings.matches(GameKey::DROP, key) {
+                    self.screen_drop_key();
                 }
             }
             AppScreen::Advancements => {
@@ -7890,6 +8163,26 @@ impl Game {
                                         }
                                         true
                                     }
+                                    // MC `DispenserBlock` / `DropperBlock` /
+                                    // `HopperBlock` / `ChestBlock`
+                                    // `useWithoutItem` → `player.openMenu`.
+                                    131 | 132 => {
+                                        let kind = if block.block_id.0 == 131 {
+                                            "dispenser"
+                                        } else {
+                                            "dropper"
+                                        };
+                                        self.open_block_container(kind, pos);
+                                        true
+                                    }
+                                    133 => {
+                                        self.open_block_container("hopper", pos);
+                                        true
+                                    }
+                                    188 => {
+                                        self.open_block_container("chest", pos);
+                                        true
+                                    }
                                     _ => false,
                                 }
                             } else {
@@ -8028,35 +8321,114 @@ impl Game {
     self.egui_ctx.options_mut(|o| o.zoom_factor = zoom);
 }
 
-    /// Digit 1-9 inside a container screen: place the carried stack into the
-    /// matching hotbar slot, or pick the hotbar slot up when the cursor is
-    /// empty (MC `AbstractContainerScreen.keyPressed` number-key SWAP /
-    /// `CreativeModeInventoryScreen` hotbar interaction).
-    fn screen_hotbar_key(&mut self, k: usize) {
-        if let Some(container) = self.inventory_container.as_mut() {
-            let idx = crate::container::PlayerContainer::HOTBAR_START + k.min(8);
-            let _ = container.container.clicked(idx as i32, 0, crate::container::ClickType::Pickup);
+    /// Open a block container screen (MC `player.openMenu` for the chest /
+    /// hopper / dispenser menus). The server keeps the contents in
+    /// `block_inventories` and syncs them via the snapshot; the client works
+    /// on a local copy and persists it on close.
+    fn open_block_container(&mut self, kind: &str, pos: [i32; 3]) {
+        let block_slots = self
+            .cached_snapshot
+            .container_inventories
+            .get(&pos)
+            .cloned()
+            .unwrap_or_default();
+        let mut ui_state = crate::ui::BlockContainerUi::new(
+            kind,
+            pos,
+            &block_slots,
+            &self.cached_snapshot.inventory,
+        );
+        ui_state.container.hotbar_start = Some(ui_state.hotbar_start());
+        ui_state.container.allow_clone = self.game_mode == GameMode::Creative;
+        ui_state.container.cooldowns = self.cached_snapshot.player_cooldowns.clone();
+        self.block_container_ui = Some(ui_state);
+        self.screen = AppScreen::ShulkerBox;
+        self.set_cursor_captured(false);
+        // MC `ServerPlayerGameMode.useItemOn` → the block's `useWithoutItem`
+        // creates the block container server-side. The client requests the
+        // authoritative menu to back the screen it opened.
+        if let Some(ref server) = self.server {
+            server.send(crate::server::ServerCommand::OpenMenu {
+                kind: kind.to_string(),
+                pos: Some(pos),
+            });
         }
     }
 
-    /// Q inside a container screen (MC `key.drop` THROW): with no hovered
-    /// slot tracking, drop the cursor stack back into the inventory (the
-    /// engine has no per-screen item-entity spawn; items land in the
-    /// inventory instead of the world).
-    fn screen_drop_key(&mut self) {
+    /// Digit 1-9 inside a container screen: swap the hovered slot with the
+    /// matching hotbar slot (MC `AbstractContainerScreen.keyPressed` →
+    /// `ClickType.SWAP`). Creative screens instead place the carried stack
+    /// into (or pick it up from) the hotbar slot directly, like MC's
+    /// `CreativeModeInventoryScreen`.
+    fn screen_hotbar_key(&mut self, k: usize) {
+        // Block containers (hopper/dispenser/shulker) own a separate
+        // Container whose hotbar region differs from the player menu.
+        if matches!(self.screen, AppScreen::Hopper | AppScreen::Dispenser | AppScreen::ShulkerBox) {
+            if let Some(ui_state) = self.block_container_ui.as_mut() {
+                if let Some(h) = ui_state.container.hovered_slot {
+                    ui_state
+                        .container
+                        .clicked(h as i32, k as i32, crate::container::ClickType::Swap);
+                }
+            }
+            return;
+        }
         if let Some(container) = self.inventory_container.as_mut() {
-            if container.container.carried.is_empty() {
-                return;
+            if self.game_mode == GameMode::Creative {
+                let idx = crate::container::PlayerContainer::HOTBAR_START + k.min(8);
+                let _ = container
+                    .container
+                    .clicked(idx as i32, 0, crate::container::ClickType::Pickup);
+            } else if let Some(h) = container.container.hovered_slot {
+                // Hotbar-slot hovers are a no-op (MC swaps slot ↔ hotbar).
+                let start = crate::container::PlayerContainer::HOTBAR_START as i32;
+                if (start..start + 9).contains(&(h as i32)) {
+                    return;
+                }
+                container
+                    .container
+                    .clicked(h as i32, k as i32, crate::container::ClickType::Swap);
             }
-            let carried = std::mem::take(&mut container.container.carried);
-            let mut inv = self.cached_snapshot.inventory.clone();
-            let leftover = inv.add_item(carried);
-            if !leftover.is_empty() {
-                container.container.carried = leftover;
+        }
+    }
+
+    /// Q inside a container screen (MC `key.drop` THROW): give the cursor
+    /// stack back to the player inventory (no per-screen item-entity spawn in
+    /// the engine, so items land in the inventory instead of the world).
+    fn screen_drop_key(&mut self) {
+        match self.screen {
+            AppScreen::Hopper | AppScreen::Dispenser | AppScreen::ShulkerBox => {
+                if let Some(ui_state) = self.block_container_ui.as_mut() {
+                    return_carried_to_inventory(
+                        &mut ui_state.container,
+                        &self.cached_snapshot.inventory,
+                        self.server.as_deref(),
+                    );
+                }
             }
-            if let Some(ref server) = self.server {
-                server.send(crate::server::ServerCommand::SetInventory(inv));
+            _ => {
+                if let Some(container) = self.inventory_container.as_mut() {
+                    return_carried_to_inventory(
+                        &mut container.container,
+                        &self.cached_snapshot.inventory,
+                        self.server.as_deref(),
+                    );
+                }
             }
+        }
+    }
+
+    /// F in world (MC `key.swapOffhand` → `ServerPlayer.swapItemWithOffHand`):
+    /// swap the selected item with the offhand.
+    fn swap_hand_with_offhand(&mut self) {
+        let mut inv = self.cached_snapshot.inventory.clone();
+        let sel = inv.selected_slot();
+        let main = inv.get(sel).cloned().unwrap_or_default();
+        let off = inv.get_offhand().clone();
+        inv.set(sel, off);
+        inv.set_offhand(main);
+        if let Some(ref server) = self.server {
+            server.send(crate::server::ServerCommand::SetInventory(inv));
         }
     }
 

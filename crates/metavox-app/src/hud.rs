@@ -22,6 +22,13 @@ pub struct HudState<'a> {
     pub hotbar_items: &'a [metavox_core::item::ItemStack],
     /// Remaining durability fraction (0..1) per hotbar slot; negative = not damageable.
     pub hotbar_durability: &'a [f32],
+    /// MC `ItemCooldowns.getCooldownPercent` per hotbar slot (0 = ready).
+    pub hotbar_cooldowns: &'a [f32],
+    /// MC `Player.getAttackStrengthScale` (0..1) for the attack indicator.
+    pub attack_strength: f32,
+    /// Item icon atlas (MC item textures) — the HUD draws real icons like
+    /// the inventory screens; `None` falls back to colored squares.
+    pub icons: Option<&'a crate::item_icons::ItemIcons>,
     pub game_mode: u8,
     pub is_riding: bool,
     /// Active `/title` text (MC `TitleComponent` overlay).
@@ -907,21 +914,91 @@ fn render_hotbar(painter: &Painter, x: f32, y: f32, state: &HudState) {
         };
         painter.rect_stroke(slot_rect, 0.0, Stroke::new(1.0, border_color));
 
-        // Item representation (colored square + count)
+        // Item representation (real icon when the atlas is available)
         if let Some(item) = state.hotbar_items.get(i) {
             if !item.is_empty() {
                 let dur = state.hotbar_durability.get(i).copied().unwrap_or(-1.0);
-                render_item_icon(painter, slot_rect, item, dur);
+                render_item_icon(painter, slot_rect, item, dur, state.icons);
+                // MC `GuiGraphics.renderItemCooldown`: translucent band over
+                // the bottom `16 * percent` of the slot (0x7FFFFFFF).
+                let cd = state.hotbar_cooldowns.get(i).copied().unwrap_or(0.0);
+                if cd > 0.0 {
+                    let top = slot_rect.top() + (16.0 * (1.0 - cd)).floor();
+                    let bottom = (top + (16.0 * cd).ceil()).min(slot_rect.bottom());
+                    painter.rect_filled(
+                        Rect::from_min_max(
+                            Pos2::new(slot_rect.left(), top),
+                            Pos2::new(slot_rect.right(), bottom),
+                        ),
+                        0.0,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 127),
+                    );
+                }
             }
         }
+
+        // MC `HotbarRenderer`: creative mode shows the 1-9 key hints above
+        // each slot.
+        if state.game_mode == 1 {
+            painter.text(
+                Pos2::new(slot_rect.center().x, slot_rect.top() - 1.0),
+                egui::Align2::CENTER_BOTTOM,
+                format!("{}", i + 1),
+                egui::FontId::monospace(8.0),
+                Color32::WHITE,
+            );
+        }
+    }
+
+    // MC `Gui.renderItemHotbar` attack indicator: an 18×18 background beside
+    // the hotbar with a bottom-up progress bar of `attackStrength * 19`.
+    let strength = state.attack_strength.clamp(0.0, 1.0);
+    if strength < 1.0 {
+        let ix = x + total_w + 6.0;
+        let iy = y - 2.0;
+        painter.rect_filled(
+            Rect::from_min_size(Pos2::new(ix, iy), egui::vec2(18.0, 18.0)),
+            0.0,
+            Color32::from_rgba_unmultiplied(0, 0, 0, 160),
+        );
+        let h = (strength * 19.0).min(18.0);
+        painter.rect_filled(
+            Rect::from_min_size(Pos2::new(ix, iy + 18.0 - h), egui::vec2(18.0, h)),
+            0.0,
+            Color32::WHITE,
+        );
     }
 }
 
-/// Render a simple item icon (colored square based on item type + count text).
-fn render_item_icon(painter: &Painter, rect: Rect, item: &metavox_core::item::ItemStack, durability: f32) {
+/// Render a hotbar item icon: the real vanilla texture when the item atlas
+/// is available (matching the inventory screens), else a colored square.
+fn render_item_icon(
+    painter: &Painter,
+    rect: Rect,
+    item: &metavox_core::item::ItemStack,
+    durability: f32,
+    icons: Option<&crate::item_icons::ItemIcons>,
+) {
     let inset = rect.shrink(3.0);
-    let color = item_color(&item.item.0);
-    painter.rect_filled(inset, 2.0, color);
+    let fallback = match (icons, icons.and_then(|ic| ic.icon_uv(&item.item.0)), icons.and_then(|ic| ic.texture_id())) {
+        (Some(_), Some(uv), Some(tex)) => {
+            painter.image(
+                tex,
+                inset,
+                Rect::from_min_max(
+                    egui::pos2(uv[0], uv[1]),
+                    egui::pos2(uv[2], uv[3]),
+                ),
+                Color32::WHITE,
+            );
+            false
+        }
+        _ => true,
+    };
+    if fallback {
+        let color = item_color(&item.item.0);
+        painter.rect_filled(inset, 2.0, color);
+    }
 
     // Count text (bottom-right) if > 1
     if item.count > 1 {

@@ -45,6 +45,9 @@ pub struct PlayerData {
     pub selected_slot: i32,
     /// Score.
     pub score: i32,
+    /// The player inventory (MC `Inventory.save`/`load`): 36 main slots,
+    /// 4 armor slots and the offhand, with full item data.
+    pub inventory: metavox_entity::PlayerInventory,
     /// Player UUID (as 4 ints).
     pub uuid: [i32; 4],
 }
@@ -69,6 +72,7 @@ impl Default for PlayerData {
             xp_total: 0,
             selected_slot: 0,
             score: 0,
+            inventory: metavox_entity::PlayerInventory::new(),
             uuid: [0, 0, 0, 0],
         }
     }
@@ -121,6 +125,21 @@ impl PlayerData {
         c.insert("XpLevel".into(), NbtTag::Int(self.xp_level));
         c.insert("XpTotal".into(), NbtTag::Int(self.xp_total));
         c.insert("Score".into(), NbtTag::Int(self.score));
+
+        // MC `Inventory.save` (Inventory.java:412-435): the `Inventory` list
+        // of `ItemStackWithSlot` entries (`{Slot, id, count, Damage}`).
+        let mut items = Vec::new();
+        for (slot, stack) in self.inventory.to_stack_list() {
+            let mut e = NbtCompound::new();
+            e.insert("Slot".into(), NbtTag::Byte(slot as i8));
+            e.insert("id".into(), NbtTag::String(stack.item.0.clone()));
+            e.insert("count".into(), NbtTag::Int(stack.count));
+            if stack.damage != 0 {
+                e.insert("Damage".into(), NbtTag::Int(stack.damage));
+            }
+            items.push(NbtTag::Compound(e));
+        }
+        c.insert("Inventory".into(), NbtTag::List(items));
 
         // Food data.
         c.insert("foodLevel".into(), NbtTag::Int(self.food_level));
@@ -209,6 +228,38 @@ impl PlayerData {
             _ => [0, 0, 0, 0],
         };
 
+        // MC `Inventory.load` (Inventory.java): rebuild from the `Inventory`
+        // list; slots 0-35 main, 36-39 armor, 40 offhand.
+        let mut inventory = metavox_entity::PlayerInventory::new();
+        if let Some(NbtTag::List(items)) = c.get("Inventory") {
+            for entry in items {
+                let NbtTag::Compound(e) = entry else { continue };
+                let slot = match e.get("Slot") {
+                    Some(NbtTag::Byte(v)) => *v as i32,
+                    Some(NbtTag::Int(v)) => *v,
+                    _ => continue,
+                };
+                let id = match e.get("id") {
+                    Some(NbtTag::String(s)) => s.clone(),
+                    _ => continue,
+                };
+                let count = e.get("count").and_then(|t| t.as_int()).unwrap_or(1);
+                let damage = e.get("Damage").and_then(|t| t.as_int()).unwrap_or(0);
+                let mut stack = metavox_core::item::ItemStack::new(
+                    metavox_core::item::ItemId::new(&id),
+                    count,
+                );
+                stack.damage = damage;
+                if slot < 36 {
+                    inventory.set(slot as usize, stack);
+                } else if (36..40).contains(&slot) {
+                    inventory.set_armor((slot - 36) as usize, stack);
+                } else if slot == 40 {
+                    inventory.set_offhand(stack);
+                }
+            }
+        }
+
         Some(PlayerData {
             pos,
             motion,
@@ -227,6 +278,7 @@ impl PlayerData {
             xp_total: get_i32("XpTotal", 0),
             selected_slot: get_i32("SelectedItemSlot", 0),
             score: get_i32("Score", 0),
+            inventory,
             uuid,
         })
     }
@@ -352,6 +404,18 @@ mod tests {
             xp_total: 100,
             selected_slot: 3,
             score: 42,
+            inventory: {
+                let mut inv = metavox_entity::PlayerInventory::new();
+                inv.set(0, metavox_core::item::ItemStack::new(
+                    metavox_core::item::ItemId::new("minecraft:stone"), 32));
+                let mut sword = metavox_core::item::ItemStack::new(
+                    metavox_core::item::ItemId::new("minecraft:iron_sword"), 1);
+                sword.damage = 17;
+                inv.set_armor(3, sword);
+                inv.set_offhand(metavox_core::item::ItemStack::new(
+                    metavox_core::item::ItemId::new("minecraft:shield"), 1));
+                inv
+            },
             uuid: [0x12345678, 0x9ABCDEF0u32 as i32, 0x11223344, 0x55667788],
         };
 
@@ -370,6 +434,17 @@ mod tests {
         assert_eq!(loaded.xp_level, data.xp_level);
         assert_eq!(loaded.selected_slot, data.selected_slot);
         assert_eq!(loaded.uuid, data.uuid);
+        // MC `Inventory.save`/`load`: slots, counts and damage round-trip.
+        assert_eq!(loaded.inventory.get(0).unwrap().count, 32);
+        assert_eq!(
+            loaded.inventory.get_armor(3).unwrap().item,
+            metavox_core::item::ItemId::new("minecraft:iron_sword")
+        );
+        assert_eq!(loaded.inventory.get_armor(3).unwrap().damage, 17);
+        assert_eq!(
+            loaded.inventory.get_offhand().item,
+            metavox_core::item::ItemId::new("minecraft:shield")
+        );
     }
 
     #[test]

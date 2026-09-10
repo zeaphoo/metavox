@@ -988,7 +988,7 @@ fn apply_s2c(lvl: &mut ClientLevel, packet: S2C, tx: &mpsc::Sender<C2S>) {
             // MC `ClientboundStopSoundPacket` — the engine's event queue has
             // no per-sound cancel; nothing to stop.
         }
-        S2C::ContainerContent { container_id, slots } => {
+        S2C::ContainerContent { container_id, state_id: _, slots } => {
             // MC `ClientboundContainerSetContentPacket`. The wire carries a
             // container id (MC menu id); the engine's container UI is keyed
             // by block position, so merge under a synthetic position derived
@@ -998,7 +998,7 @@ fn apply_s2c(lvl: &mut ClientLevel, packet: S2C, tx: &mpsc::Sender<C2S>) {
             let pos = [container_id as i32, -29_999_984, -29_999_984];
             lvl.container_inventories.insert(pos, slots);
         }
-        S2C::ContainerSetSlot { container_id, slot, item } => {
+        S2C::ContainerSetSlot { container_id, state_id: _, slot, item } => {
             let pos = [container_id as i32, -29_999_984, -29_999_984];
             if let Some(slots) = lvl.container_inventories.get_mut(&pos) {
                 let idx = slot.max(0) as usize;
@@ -1182,6 +1182,25 @@ impl crate::server::ServerBackend for RemoteServer {
             ServerCommand::UseBlock(pos) => C2S::UseBlock { clicked_pos: pos },
             ServerCommand::SelectSlot(slot) => C2S::SetCarriedSlot { slot: slot as u16 },
             ServerCommand::SetInventory(inv) => C2S::SetInventory { inv },
+            ServerCommand::OpenMenu { kind, pos } => C2S::OpenMenu { kind, pos },
+            ServerCommand::ContainerClick {
+                menu_id,
+                state_id,
+                slot,
+                button,
+                click_type,
+            } => C2S::ContainerClick {
+                container_id: menu_id,
+                state_id,
+                slot,
+                button,
+                click_type,
+                carried: metavox_core::item::ItemStack::empty(),
+            },
+            ServerCommand::ContainerClose { menu_id } => {
+                C2S::ContainerClose { container_id: menu_id }
+            }
+            ServerCommand::PlaceRecipe { grid } => C2S::PlaceRecipe { grid },
             ServerCommand::Chat(msg) => C2S::Chat { message: msg },
             ServerCommand::EditBook { slot, pages, title } => C2S::EditBook {
                 slot: slot as u16,
@@ -1275,6 +1294,8 @@ impl crate::server::ServerBackend for RemoteServer {
             use_item: None,
             use_item_remaining: 0,
             use_item_total: 0,
+            player_cooldowns: Vec::new(),
+            attack_strength: 1.0,
             player_sleeping: false,
             player_sleeping_yaw: 0.0,
             entity_count: lvl.entities.len(),
@@ -1325,6 +1346,7 @@ impl crate::server::ServerBackend for RemoteServer {
             piston_animations: Vec::new(),
             door_swings: Vec::new(),
             container_inventories: lvl.container_inventories.clone(),
+            container_menu: None,
             merchant_offers: lvl.merchant_offers.clone(),
             horse_inventory: lvl.horse_inventory.clone(),
             in_end: false,

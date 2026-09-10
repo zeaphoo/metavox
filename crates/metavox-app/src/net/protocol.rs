@@ -150,13 +150,24 @@ pub enum C2S {
     /// menu (container_id 0 = player inventory).
     ContainerClick {
         container_id: u8,
+        /// MC `ServerboundContainerClickPacket.stateId` — the last state the
+        /// client saw; a mismatch makes the server resend full content.
+        state_id: i32,
         slot: i16,
-        button: u8,
-        mode: u8,
+        button: i8,
+        /// MC `ClickType` ordinal (PICKUP/QUICK_MOVE/SWAP/CLONE/THROW/
+        /// QUICK_CRAFT/PICKUP_ALL).
+        click_type: u8,
         carried: metavox_core::item::ItemStack,
     },
+    /// Client opened a menu screen (metavox addition: MC opens menus
+    /// server-side via `player.openMenu`; here the client requests the menu
+    /// backing the screen it opened).
+    OpenMenu { kind: String, pos: Option<[i32; 3]> },
     /// MC `ServerboundContainerClosePacket`.
     ContainerClose { container_id: u8 },
+    /// MC `ServerboundPlaceRecipePacket` — recipe-book fill.
+    PlaceRecipe { grid: Vec<Option<metavox_core::item::ItemStack>> },
     /// MC `ServerboundContainerButtonClickPacket` (generic button).
     ContainerButton { container_id: u8, button: u8 },
     /// MC `ServerboundSelectTradePacket` — pick a villager trade.
@@ -337,10 +348,11 @@ pub enum S2C {
     /// MC `ClientboundSetDefaultSpawnPositionPacket`.
     SetDefaultSpawn { pos: [i32; 3] },
     /// MC `ClientboundContainerSetContentPacket` — full container content.
-    ContainerContent { container_id: u8, slots: Vec<metavox_core::item::ItemStack> },
+    ContainerContent { container_id: u8, state_id: i32, slots: Vec<metavox_core::item::ItemStack> },
     /// MC `ClientboundContainerSetSlotPacket`.
     ContainerSetSlot {
         container_id: u8,
+        state_id: i32,
         slot: i16,
         item: metavox_core::item::ItemStack,
     },

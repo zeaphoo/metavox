@@ -197,6 +197,14 @@ pub fn render_crafting_ui(
         crafted: Vec::new(),
     };
 
+    // MC `AbstractContainerScreen` slotId -999: an outside-slot click with a
+    // carried stack returns it to the inventory (no screen-level drop entity).
+    let outside = ui.interact(
+        ui.max_rect(),
+        ui.id().with("crafting_outside"),
+        egui::Sense::click(),
+    );
+
     let avail = ui.available_size();
     // MC `CraftingScreen`: imageWidth=176, imageHeight=166.
     let panel_w = 176.0;
@@ -379,6 +387,9 @@ pub fn render_crafting_ui(
     }
 
     // ── Close (Esc / E) ──
+    if outside.clicked() && !state.carried.is_empty() {
+        snap.give_back.push(std::mem::take(&mut state.carried));
+    }
     if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
         snap.close = true;
     }
